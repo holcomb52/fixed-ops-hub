@@ -25,10 +25,12 @@ ROSTER_PATH = Path(__file__).resolve().parent.parent / "data" / "advisor_roster.
 
 PLAN_ORDER = [PLAN_SEASONED, PLAN_NEW_ADVISORS, PLAN_NEW_ADVISORS_GUARANTEE]
 
-# Advisors who belong on the weekly-guarantee plan when still on the roster.
-# Used only to move/rename — never to re-add someone after Remove.
-GUARANTEE_ROSTER_ADVISORS = frozenset({"Shane Bueschel"})
+# Advisors whose pay plan is forced back onto the weekly guarantee while they
+# are still rostered. Not a re-add list and not a rename list. Shane Bueschel
+# is not included: Manage advisor roster → Move must persist for him.
+GUARANTEE_ROSTER_ADVISORS = frozenset()
 
+# Missing advisor ids are filled in place on whatever plan the advisor is on.
 GUARANTEE_ADVISOR_IDS: Dict[str, dict] = {
     "Shane Bueschel": {"advisor_id": "3859"},
 }
@@ -38,16 +40,15 @@ def _name_on_guarantee_plan(name: str) -> bool:
     clean = (name or "").strip()
     if not clean:
         return False
-    if clean in GUARANTEE_ROSTER_ADVISORS:
-        return True
-    return clean.split()[0].lower() == "shane"
+    return clean in GUARANTEE_ROSTER_ADVISORS
 
 
 def ensure_guarantee_roster_advisors(roster: Dict[str, List[AdvisorPayrollRow]]) -> bool:
-    """Move known guarantee advisors onto the guarantee plan if they are already rostered.
+    """Move rostered names in GUARANTEE_ROSTER_ADVISORS onto the guarantee plan.
 
-    Does not re-insert advisors who were removed via Manage advisor roster.
-    Returns True if the roster changed.
+    Does not re-insert advisors who were removed via Manage advisor roster,
+    and does not rename anyone. Fills a missing advisor id from
+    GUARANTEE_ADVISOR_IDS without changing plan. Returns True if the roster changed.
     """
     changed = False
     for plan in PLAN_ORDER:
@@ -60,10 +61,6 @@ def ensure_guarantee_roster_advisors(roster: Dict[str, List[AdvisorPayrollRow]])
             rows.remove(row)
             row.plan_type = PLAN_NEW_ADVISORS_GUARANTEE
             apply_plan_defaults(row, PLAN_NEW_ADVISORS_GUARANTEE)
-            if row.name == "Shane Bueschel" or (
-                row.name.split()[0].lower() == "shane" and len(row.name.split()) > 1
-            ):
-                row.name = "Shane Bueschel"
             spec = GUARANTEE_ADVISOR_IDS.get(row.name, {})
             if spec.get("advisor_id") and not row.advisor_id:
                 row.advisor_id = spec["advisor_id"]

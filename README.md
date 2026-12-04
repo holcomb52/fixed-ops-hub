@@ -125,6 +125,7 @@ The repo still contains a leftover `create-next-app` scaffold (`src/`, `package.
 | Tab | Status |
 |-----|--------|
 | Home | Live — connection status and module index |
+| VIN Documents | Live — scan reports and other files, one folder per VIN |
 | Payroll | Live — technician, advisor, and receptionist pay |
 | Flag Sheet | Live — technician flag hours |
 | Warranty | Live — warranty ELR analysis |
@@ -144,5 +145,15 @@ The repo still contains a leftover `create-next-app` scaffold (`src/`, `package.
 3. Open **Warranty Audit**. Store the warranty manual and the dealer audit guide. A text PDF is stored directly. A photo scan is read once, then every repair order is checked against both documents.
 4. On your phone, tap **Open camera**, snap every page, then tap **Add these pictures to the claim**. The camera stays open between pages. You can add up to 20. Click **Read repair order**, fix anything that was read wrong, then **Check this document**. To save the audit, this app's secrets need `SUPABASE_URL` and `SUPABASE_KEY` copied from the original Fixed Ops Hub app. The warranty audit tables are already in that Supabase project.
 5. Download the findings CSV, or click **Save audit to history** to keep it on this page and under Reports.
+
+## VIN Documents
+
+Scan reports and other repair-order files, stored in a folder named for the VIN. PDF, Excel (.xlsx), JPEG, and HEIC. Anyone who can open the page can open any file. There is no delete button. A file is removed after 24 months have passed from its repair order date (not the upload date).
+
+On an existing Supabase project, run `supabase/vin_documents.sql` once in the SQL Editor. That creates the `vin_documents` table, the private `vin-documents` storage bucket, and a purge function. It does not delete anything and it does not turn on a schedule. A new project that runs `supabase/schema.sql` already includes the same SQL.
+
+Technicians sign in with `TECHNICIAN_PASSWORD` and only see this page. `APP_PASSWORD` still opens the rest of the app, including this page. Set the technician password to a different value from `APP_PASSWORD` and `PARTS_MANAGER_PASSWORD`.
+
+Opening the page runs the cleanup once per signed-in session and deletes a file only when its repair order date is at least 24 months ago. The optional `pg_cron` lines in `supabase/vin_documents.sql` stay commented out. Uncomment them only if you also want Postgres to delete expired rows on a schedule. Streamlit Cloud does not run that schedule for you.
 
 The checker flags what an auditor looks for: tech notes that do not justify the repair, missing time punches, hours in the notes that do not match the labor line, a plus sign next to a job number without your signature, and Goodwill without your signature. Blank boxes on the claim acknowledgement are not flagged. A finding from the warranty manual or the audit guide is added only when it quotes a sentence from that stored document. The checker does not fill in Stellantis policy from memory.

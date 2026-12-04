@@ -44,6 +44,7 @@ try:
         clamp_nav_page,
         current_user_label,
         is_parts_manager,
+        is_technician,
         needs_password_warning,
         require_login,
         sign_out,
@@ -60,6 +61,7 @@ try:
         home,
         labor_rate,
         payroll,
+        vin_documents,
         parts,
         reports,
         warranty,
@@ -91,6 +93,7 @@ if not require_login():
 
 ALL_PAGES = {
     "Home": home.render,
+    "VIN Documents": vin_documents.render,
     "Payroll": payroll.render,
     "Flag Sheet": flag_sheet.render,
     "Warranty": warranty.render,
@@ -107,6 +110,7 @@ ALL_PAGES = {
 
 NAV_LABELS = {
     "Home": "🏠  Home",
+    "VIN Documents": "📁  VIN Documents",
     "Payroll": "💰  Payroll",
     "Flag Sheet": "📋  Flag Sheet",
     "Warranty": "🛡️  Warranty",
@@ -125,7 +129,12 @@ visible_page_names = allowed_pages()
 PAGES = {name: ALL_PAGES[name] for name in visible_page_names if name in ALL_PAGES}
 
 with st.sidebar:
-    brand_tag = "Parts" if is_parts_manager() else "Command Center"
+    if is_parts_manager():
+        brand_tag = "Parts"
+    elif is_technician():
+        brand_tag = "Technician"
+    else:
+        brand_tag = "Command Center"
     st.markdown(
         f"""
         <div class="brand-block">

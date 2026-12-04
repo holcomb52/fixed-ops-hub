@@ -9,10 +9,12 @@ import streamlit as st
 
 ROLE_ADMIN = "admin"
 ROLE_PARTS_MANAGER = "parts_manager"
+ROLE_TECHNICIAN = "technician"
 
-# Full navigation order for admins / local (no password) sessions.
+# Full navigation order for the admin password.
 ALL_PAGES = [
     "Home",
+    "VIN Documents",
     "Payroll",
     "Flag Sheet",
     "Warranty",
@@ -27,7 +29,11 @@ ALL_PAGES = [
     "Reports",
 ]
 
-PARTS_MANAGER_PAGES = ["Parts", "Reports"]
+# Parts manager keeps Parts and Reports, and can also open the VIN file vault.
+PARTS_MANAGER_PAGES = ["Parts", "Reports", "VIN Documents"]
+
+# Technicians only get the VIN file vault. Payroll and warranty stay off this list.
+TECHNICIAN_PAGES = ["VIN Documents"]
 
 
 def _secret(key: str, default: str = "") -> str:
@@ -52,8 +58,16 @@ def _parts_manager_label() -> str:
     return _secret("PARTS_MANAGER_LABEL", "Parts Manager") or "Parts Manager"
 
 
+def _technician_password() -> str:
+    return _secret("TECHNICIAN_PASSWORD")
+
+
+def _technician_label() -> str:
+    return _secret("TECHNICIAN_LABEL", "Technician") or "Technician"
+
+
 def auth_enabled() -> bool:
-    return bool(_admin_password() or _parts_manager_password())
+    return bool(_admin_password() or _parts_manager_password() or _technician_password())
 
 
 def needs_password_warning(*, database_configured: bool, auth_on: Optional[bool] = None) -> bool:
@@ -71,6 +85,8 @@ def current_user_label() -> str:
     role = current_role()
     if role == ROLE_PARTS_MANAGER:
         return str(st.session_state.get("fixed_ops_user_label") or _parts_manager_label())
+    if role == ROLE_TECHNICIAN:
+        return str(st.session_state.get("fixed_ops_user_label") or _technician_label())
     return str(st.session_state.get("fixed_ops_user_label") or "Admin")
 
 
@@ -78,10 +94,16 @@ def is_parts_manager() -> bool:
     return current_role() == ROLE_PARTS_MANAGER
 
 
+def is_technician() -> bool:
+    return current_role() == ROLE_TECHNICIAN
+
+
 def allowed_pages(role: Optional[str] = None) -> List[str]:
     role = role or current_role()
     if role == ROLE_PARTS_MANAGER:
         return list(PARTS_MANAGER_PAGES)
+    if role == ROLE_TECHNICIAN:
+        return list(TECHNICIAN_PAGES)
     return list(ALL_PAGES)
 
 
@@ -96,8 +118,14 @@ def resolve_login(
     admin_password: str = "",
     parts_manager_password: str = "",
     parts_manager_label: str = "Parts Manager",
+    technician_password: str = "",
+    technician_label: str = "Technician",
 ) -> Optional[Tuple[str, str]]:
-    """Return (role, display_label) when the password matches."""
+    """Return (role, display_label) when the password matches.
+
+    When two roles share a password, the earlier role wins: admin, then
+    parts manager, then technician. Give each role its own password.
+    """
     entered = (entered or "").strip()
     if not entered:
         return None
@@ -105,6 +133,8 @@ def resolve_login(
         return ROLE_ADMIN, "Admin"
     if parts_manager_password and entered == parts_manager_password:
         return ROLE_PARTS_MANAGER, parts_manager_label or "Parts Manager"
+    if technician_password and entered == technician_password:
+        return ROLE_TECHNICIAN, technician_label or "Technician"
     return None
 
 
@@ -114,6 +144,8 @@ def _match_password(entered: str) -> Optional[Tuple[str, str]]:
         admin_password=_admin_password(),
         parts_manager_password=_parts_manager_password(),
         parts_manager_label=_parts_manager_label(),
+        technician_password=_technician_password(),
+        technician_label=_technician_label(),
     )
 
 
@@ -170,8 +202,9 @@ def require_login() -> bool:
     return False
 
 
-def clamp_nav_page(page: str) -> str:
-    allowed = allowed_pages()
+def clamp_nav_page(page: str, role: Optional[str] = None) -> str:
+    """Send a page the role cannot open back to that role's default page."""
+    allowed = allowed_pages(role)
     if page in allowed:
         return page
-    return default_page_for_role()
+    return default_page_for_role(role)

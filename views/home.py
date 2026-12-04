@@ -37,6 +37,9 @@ def render():
     if st.button("Open Warranty Audit", type="primary", use_container_width=True):
         st.session_state.pending_nav = "Warranty Audit"
         st.rerun()
+    if st.button("Open VIN Documents", use_container_width=True):
+        st.session_state.pending_nav = "VIN Documents"
+        st.rerun()
 
     c1, c2, c3, c4 = st.columns(4)
     stats = [
@@ -61,6 +64,7 @@ def render():
     )
 
     cards = [
+        ("📁 VIN Documents", "Scan reports and other files, saved in a folder named for the VIN.", "Live", "cyan"),
         ("💰 Payroll", "Technician flag sheets + service advisor pay plans", "Live", "cyan"),
         ("🛡️ Warranty", "Customer-pay ELR analysis for rate submissions.", "Live", "green"),
         ("🔎 Warranty Audit", "Check a repair order against the stored Stellantis warranty manual.", "Live", "orange"),

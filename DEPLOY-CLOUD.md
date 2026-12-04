@@ -74,15 +74,18 @@ SUPABASE_KEY = "your_service_role_key_here"
 APP_PASSWORD = "choose-a-strong-admin-password"
 PARTS_MANAGER_PASSWORD = "choose-a-strong-parts-password"
 PARTS_MANAGER_LABEL = "Parts Manager"
+TECHNICIAN_PASSWORD = "choose-a-different-technician-password"
+TECHNICIAN_LABEL = "Technician"
 ```
 
 Use the **service_role** key from Supabase (not the anon key). After RLS is enabled, the anon key cannot read or write payroll tables.
 
-- `APP_PASSWORD` — full Fixed Ops Hub access (you). **Required** whenever the app is on a public URL with Supabase connected.
-- `PARTS_MANAGER_PASSWORD` — Parts tab + Parts Returns / Stocking reports only (Parts Manager)
+- `APP_PASSWORD` — full Fixed Ops Hub access (you), including VIN Documents. **Required** whenever the app is on a public URL with Supabase connected.
+- `PARTS_MANAGER_PASSWORD` — Parts, Reports, and VIN Documents (Parts Manager)
+- `TECHNICIAN_PASSWORD` — VIN Documents only. Give this password to technicians. It must be different from the other two passwords. If two passwords are the same, the higher role wins (admin, then parts manager, then technician).
 - `OPENAI_API_KEY` — required only for **Warranty Audit** (repair-order photos). Optional `OPENAI_MODEL` defaults to `gpt-4o` and must be vision-capable. Leave the key blank if you do not use that page.
 
-On an existing Supabase project, also run `supabase/warranty_audit_tables.sql` once so the manual and audit history can sync. New projects that run the full `supabase/schema.sql` already include those tables.
+On an existing Supabase project, also run `supabase/warranty_audit_tables.sql` once so the manual and audit history can sync. Run `supabase/vin_documents.sql` once so VIN folders can store files. New projects that run the full `supabase/schema.sql` already include those tables. The VIN script does not delete data and does not schedule a cleanup job.
 
 5. Click **Deploy**.
 
@@ -94,7 +97,7 @@ Wait 2–5 minutes. Streamlit gives you a public URL.
 
 In **Google Chrome** on Mac and Windows, bookmark your Streamlit URL.
 
-Sign in with `APP_PASSWORD` (full access) or give the Parts Manager `PARTS_MANAGER_PASSWORD`.
+Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER_PASSWORD`, or give technicians `TECHNICIAN_PASSWORD` (VIN Documents only).
 
 ---
 
@@ -104,7 +107,7 @@ Sign in with `APP_PASSWORD` (full access) or give the Parts Manager `PARTS_MANAG
 |-------|--------|
 | **No Windows install** | Cloud runs on Streamlit servers — your PC only needs Chrome |
 | **Saved reports** | Payroll and warranty saves go to Supabase when configured |
-| **Passwords** | `APP_PASSWORD` = full app; `PARTS_MANAGER_PASSWORD` = Parts + Parts Returns only |
+| **Passwords** | `APP_PASSWORD` = full app; `PARTS_MANAGER_PASSWORD` = Parts, Reports, and VIN Documents; `TECHNICIAN_PASSWORD` = VIN Documents only |
 | **Updates** | Push changes to GitHub → Streamlit redeploys automatically |
 | **AI** | This app does not use AI — it is spreadsheet math and reporting only |
 

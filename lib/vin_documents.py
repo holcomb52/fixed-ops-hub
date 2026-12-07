@@ -1,0 +1,412 @@
+"""VIN folders for scan reports and other repair-order files.
+
+A folder is the normalized VIN. One VIN can hold files from more than one
+repair order. Each file stores its own repair order date, and that date — not
+the upload time — is the 24-month retention clock.
+
+The rest of Fixed Ops Hub stores a VIN as free text (the warranty audit field
+is a plain text box and does not require 17 characters). This module follows
+that: letters and numbers, spaces removed, uppercased, 1 to 32 characters.
+Search matches a full VIN and a partial VIN.
+"""
+
+from __future__ import annotations
+
+import calendar
+import re
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Iterable, Sequence
+
+from openpyxl import load_workbook
+
+RETENTION_MONTHS = 24
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+BUCKET_NAME = "vin-documents"
+TABLE_NAME = "vin_documents"
+SQL_FILE = Path(__file__).resolve().parent.parent / "supabase" / "vin_documents.sql"
+
+_VIN_RE = re.compile(r"^[A-Z0-9]{1,32}$")
+_HEIF_BRANDS = {
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"heim",
+    b"heis",
+    b"heif",
+    b"mif1",
+    b"msf1",
+}
+
+
+class VinDocumentError(ValueError):
+    """A file or VIN the vault will not accept."""
+
+
+@dataclass(frozen=True)
+class VinDocument:
+    id: str
+    vin: str
+    repair_order_date: date
+    repair_order_number: str | None
+    original_filename: str
+    content_type: str
+    storage_path: str
+    byte_size: int
+    uploaded_at: datetime
+
+
+@dataclass(frozen=True)
+class VinSearchResult:
+    normalized_query: str
+    matches: list[str]
+    open_vin: str | None
+    start_empty_folder: bool
+
+
+def vin_documents_sql() -> str:
+    if SQL_FILE.exists():
+        return SQL_FILE.read_text().strip()
+    return ""
+
+
+def normalize_vin(value: str) -> str:
+    """Uppercase a VIN and remove spaces."""
+    return re.sub(r"\s+", "", value or "").upper()
+
+
+def validate_vin(vin: str) -> str | None:
+    """Return an error message, or None when the VIN can name a folder."""
+    if not vin:
+        return "Enter a VIN."
+    if not _VIN_RE.fullmatch(vin):
+        return "Use letters and numbers only, up to 32 characters."
+    return None
+
+
+def add_months(value: date, months: int) -> date:
+    """Add calendar months, clamping the day to the end of the target month."""
+    month_index = value.month - 1 + months
+    year = value.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def retention_deadline(repair_order_date: date) -> date:
+    """First day the file may be removed: the repair order date plus 24 months."""
+    return add_months(repair_order_date, RETENTION_MONTHS)
+
+
+def is_eligible_for_removal(repair_order_date: date, as_of: date) -> bool:
+    """True once 24 months have passed since the repair order date.
+
+    A file is eligible on its anniversary day. A file uploaded today with an
+    old repair order date is eligible. A file uploaded years ago with a recent
+    repair order date is kept.
+    """
+    return as_of >= retention_deadline(repair_order_date)
+
+
+def order_vin_matches(query: str, vins: Iterable[str]) -> list[str]:
+    """Exact VIN first, then other folders that contain the query."""
+    normalized = normalize_vin(query)
+    unique = sorted({normalize_vin(vin) for vin in vins if normalize_vin(vin)})
+    if not normalized:
+        return []
+    exact = [vin for vin in unique if vin == normalized]
+    partial = [vin for vin in unique if normalized in vin and vin != normalized]
+    return exact + partial
+
+
+def resolve_vin_search(query: str, known_vins: Iterable[str]) -> VinSearchResult:
+    """Decide which folder a search should open.
+
+    An exact VIN opens that folder. One partial match opens that folder.
+    Several partial matches stay on a pick list. No match opens an empty
+    folder under the typed VIN so the first file can be uploaded. Nothing is
+    stored until an upload succeeds.
+    """
+    normalized = normalize_vin(query)
+    error = validate_vin(normalized)
+    if error:
+        raise VinDocumentError(error)
+    matches = order_vin_matches(normalized, known_vins)
+    if normalized in matches or len(matches) == 1:
+        open_vin = normalized if normalized in matches else matches[0]
+        return VinSearchResult(
+            normalized_query=normalized,
+            matches=matches,
+            open_vin=open_vin,
+            start_empty_folder=open_vin not in matches and not matches,
+        )
+    if len(matches) > 1:
+        return VinSearchResult(
+            normalized_query=normalized,
+            matches=matches,
+            open_vin=None,
+            start_empty_folder=False,
+        )
+    return VinSearchResult(
+        normalized_query=normalized,
+        matches=[],
+        open_vin=normalized,
+        start_empty_folder=True,
+    )
+
+
+def documents_for_export(
+    documents: Sequence[VinDocument],
+    selected_ids: Iterable[str],
+) -> list[VinDocument]:
+    """Keep folder order and drop every file whose checkbox is off."""
+    chosen = {str(item) for item in selected_ids if item}
+    return [document for document in documents if document.id in chosen]
+
+
+def document_sort_key(document: VinDocument) -> tuple:
+    return (
+        document.repair_order_date,
+        document.uploaded_at,
+        document.original_filename.lower(),
+        document.id,
+    )
+
+
+def clean_repair_order_number(value: str | None) -> str | None:
+    text = " ".join((value or "").split())
+    if not text:
+        return None
+    if len(text) > 64:
+        raise VinDocumentError("Repair order number must be 64 characters or fewer.")
+    return text
+
+
+def safe_filename(filename: str) -> str:
+    base = Path(filename or "").name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return (cleaned or "file")[:120]
+
+
+def storage_object_path(vin: str, document_id: str, filename: str) -> str:
+    return f"{vin}/{document_id}/{safe_filename(filename)}"
+
+
+def prepare_new_document(
+    *,
+    vin: str,
+    filename: str,
+    data: bytes,
+    repair_order_date: date | None,
+    repair_order_number: str | None = None,
+    uploaded_at: datetime | None = None,
+    document_id: str | None = None,
+) -> VinDocument:
+    """Validate an upload and build the metadata row. Does not store bytes."""
+    normalized = normalize_vin(vin)
+    error = validate_vin(normalized)
+    if error:
+        raise VinDocumentError(error)
+    if not isinstance(repair_order_date, date):
+        raise VinDocumentError("Repair order date is required.")
+    payload = bytes(data or b"")
+    if not payload:
+        raise VinDocumentError("That file is empty.")
+    if len(payload) > MAX_UPLOAD_BYTES:
+        raise VinDocumentError("Each file must be 50 MB or smaller.")
+    original = Path(filename or "").name.strip() or "file"
+    kind = _detect_kind(original, payload)
+    content_type = _content_type(original, kind)
+    if kind == "xlsx":
+        _assert_excel_readable(payload)
+    doc_id = document_id or str(uuid.uuid4())
+    stored_at = _as_utc(uploaded_at or datetime.now(timezone.utc))
+    return VinDocument(
+        id=doc_id,
+        vin=normalized,
+        repair_order_date=repair_order_date,
+        repair_order_number=clean_repair_order_number(repair_order_number),
+        original_filename=original,
+        content_type=content_type,
+        storage_path=storage_object_path(normalized, doc_id, original),
+        byte_size=len(payload),
+        uploaded_at=stored_at,
+    )
+
+
+def document_to_row(document: VinDocument) -> dict:
+    return {
+        "id": document.id,
+        "vin": document.vin,
+        "repair_order_date": document.repair_order_date.isoformat(),
+        "repair_order_number": document.repair_order_number,
+        "original_filename": document.original_filename,
+        "content_type": document.content_type,
+        "storage_path": document.storage_path,
+        "byte_size": document.byte_size,
+        "uploaded_at": document.uploaded_at.astimezone(timezone.utc).isoformat(),
+    }
+
+
+def row_to_document(row: dict) -> VinDocument:
+    ro_number = row.get("repair_order_number")
+    return VinDocument(
+        id=str(row["id"]),
+        vin=normalize_vin(str(row.get("vin") or "")),
+        repair_order_date=parse_stored_date(row.get("repair_order_date")),
+        repair_order_number=str(ro_number).strip() if ro_number else None,
+        original_filename=str(row.get("original_filename") or ""),
+        content_type=str(row.get("content_type") or ""),
+        storage_path=str(row.get("storage_path") or ""),
+        byte_size=int(row.get("byte_size") or 0),
+        uploaded_at=_parse_datetime(row.get("uploaded_at")),
+    )
+
+
+class MemoryVinDocumentStore:
+    """In-memory vault used by tests. Same rules as the Supabase store."""
+
+    def __init__(self) -> None:
+        self._documents: list[VinDocument] = []
+        self._blobs: dict[str, bytes] = {}
+
+    def upload(
+        self,
+        *,
+        vin: str,
+        filename: str,
+        data: bytes,
+        repair_order_date: date | None,
+        repair_order_number: str | None = None,
+        uploaded_at: datetime | None = None,
+    ) -> VinDocument:
+        document = prepare_new_document(
+            vin=vin,
+            filename=filename,
+            data=data,
+            repair_order_date=repair_order_date,
+            repair_order_number=repair_order_number,
+            uploaded_at=uploaded_at,
+        )
+        self._documents.append(document)
+        self._blobs[document.storage_path] = bytes(data)
+        return document
+
+    def list_vins(self) -> list[str]:
+        return sorted({document.vin for document in self._documents})
+
+    def list_for_vin(self, vin: str) -> list[VinDocument]:
+        key = normalize_vin(vin)
+        return sorted(
+            (document for document in self._documents if document.vin == key),
+            key=document_sort_key,
+        )
+
+    def download(self, storage_path: str) -> bytes:
+        try:
+            return self._blobs[storage_path]
+        except KeyError as exc:
+            raise VinDocumentError("That file is no longer stored.") from exc
+
+    def purge_expired(self, as_of: date) -> list[str]:
+        removed: list[str] = []
+        kept: list[VinDocument] = []
+        for document in self._documents:
+            if is_eligible_for_removal(document.repair_order_date, as_of):
+                removed.append(document.id)
+                self._blobs.pop(document.storage_path, None)
+            else:
+                kept.append(document)
+        self._documents = kept
+        return removed
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def parse_stored_date(value: object) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "")[:10]
+    return date.fromisoformat(text)
+
+
+def _parse_datetime(value: object) -> datetime:
+    if isinstance(value, datetime):
+        return _as_utc(value)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    text = str(value or "").replace("Z", "+00:00")
+    return _as_utc(datetime.fromisoformat(text))
+
+
+def _content_type(filename: str, kind: str) -> str:
+    if kind == "pdf":
+        return "application/pdf"
+    if kind == "jpeg":
+        return "image/jpeg"
+    if kind == "heic":
+        return "image/heic"
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".xlsm":
+        return "application/vnd.ms-excel.sheet.macroEnabled.12"
+    return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _detect_kind(filename: str, data: bytes) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".xls":
+        raise VinDocumentError(
+            "Save this spreadsheet as .xlsx and upload that file. "
+            "Excel 97-2003 .xls files are not stored."
+        )
+    expected = {
+        ".pdf": "pdf",
+        ".xlsx": "xlsx",
+        ".xlsm": "xlsx",
+        ".jpg": "jpeg",
+        ".jpeg": "jpeg",
+        ".heic": "heic",
+        ".heif": "heic",
+    }.get(suffix)
+    if expected is None:
+        raise VinDocumentError("Upload a PDF, Excel workbook (.xlsx), JPEG, or HEIC file.")
+    if expected == "pdf" and not data.startswith(b"%PDF"):
+        raise VinDocumentError(f"{filename} is not a PDF.")
+    if expected == "jpeg" and not data.startswith(b"\xff\xd8\xff"):
+        raise VinDocumentError(f"{filename} is not a JPEG.")
+    if expected == "heic" and not _is_heif(data):
+        raise VinDocumentError(f"{filename} is not a HEIC image.")
+    if expected == "xlsx" and not data.startswith(b"PK"):
+        raise VinDocumentError(f"{filename} is not an Excel workbook.")
+    return expected
+
+
+def _is_heif(data: bytes) -> bool:
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        return False
+    return data[8:12] in _HEIF_BRANDS
+
+
+def _assert_excel_readable(data: bytes) -> None:
+    try:
+        workbook = load_workbook(BytesIO(data), read_only=True, data_only=False)
+        try:
+            _ = workbook.sheetnames
+        finally:
+            workbook.close()
+    except VinDocumentError:
+        raise
+    except Exception as exc:
+        raise VinDocumentError(
+            "That Excel file could not be read. Save it as .xlsx and try again."
+        ) from exc

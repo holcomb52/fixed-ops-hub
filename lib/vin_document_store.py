@@ -1,0 +1,137 @@
+"""Supabase Storage plus the vin_documents table.
+
+Bytes live in the private `vin-documents` bucket. Metadata lives in Postgres.
+There is no uploader column: any signed-in user who can open this page can
+read every file. The service_role key bypasses row level security.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+
+from lib.vin_documents import (
+    BUCKET_NAME,
+    TABLE_NAME,
+    VinDocument,
+    document_sort_key,
+    document_to_row,
+    is_eligible_for_removal,
+    normalize_vin,
+    parse_stored_date,
+    prepare_new_document,
+    row_to_document,
+)
+
+_PAGE_SIZE = 1000
+_COLUMNS = (
+    "id,vin,repair_order_date,repair_order_number,original_filename,"
+    "content_type,storage_path,byte_size,uploaded_at"
+)
+
+
+class SupabaseVinDocumentStore:
+    def __init__(self, client) -> None:
+        self.client = client
+
+    def upload(
+        self,
+        *,
+        vin: str,
+        filename: str,
+        data: bytes,
+        repair_order_date: date | None,
+        repair_order_number: str | None = None,
+        uploaded_at=None,
+    ) -> VinDocument:
+        document = prepare_new_document(
+            vin=vin,
+            filename=filename,
+            data=data,
+            repair_order_date=repair_order_date,
+            repair_order_number=repair_order_number,
+            uploaded_at=uploaded_at,
+        )
+        bucket = self.client.storage.from_(BUCKET_NAME)
+        bucket.upload(
+            document.storage_path,
+            bytes(data),
+            file_options={"content-type": document.content_type},
+        )
+        try:
+            self.client.table(TABLE_NAME).insert(document_to_row(document)).execute()
+        except Exception:
+            try:
+                bucket.remove([document.storage_path])
+            except Exception:
+                pass
+            raise
+        return document
+
+    def list_vins(self) -> list[str]:
+        rows = self._select_all("vin")
+        return sorted({normalize_vin(str(row.get("vin") or "")) for row in rows if row.get("vin")})
+
+    def list_for_vin(self, vin: str) -> list[VinDocument]:
+        key = normalize_vin(vin)
+        rows = self._select_all(_COLUMNS, vin=key)
+        documents = [row_to_document(row) for row in rows]
+        return sorted(documents, key=document_sort_key)
+
+    def download(self, storage_path: str) -> bytes:
+        payload = self.client.storage.from_(BUCKET_NAME).download(storage_path)
+        if isinstance(payload, str):
+            return payload.encode("utf-8")
+        return bytes(payload)
+
+    def purge_expired(self, as_of: date) -> list[str]:
+        """Delete storage objects and rows whose repair order date is 24 months old.
+
+        Upload time is ignored. A storage failure leaves the rows in place so
+        the next run can try again. This is the cleanup Streamlit Cloud can
+        run: the VIN Documents page calls it once per signed-in session.
+        """
+        rows = self._select_all("id,storage_path,repair_order_date")
+        expired = []
+        for row in rows:
+            repair_order_date = parse_stored_date(row.get("repair_order_date"))
+            if is_eligible_for_removal(repair_order_date, as_of):
+                expired.append(row)
+        if not expired:
+            return []
+        paths = [str(row["storage_path"]) for row in expired if row.get("storage_path")]
+        removed_ids = [str(row["id"]) for row in expired if row.get("id")]
+        self._remove_objects(paths)
+        for start in range(0, len(removed_ids), 100):
+            (
+                self.client.table(TABLE_NAME)
+                .delete()
+                .in_("id", removed_ids[start : start + 100])
+                .execute()
+            )
+        return removed_ids
+
+    def _remove_objects(self, paths: list[str]) -> None:
+        bucket = self.client.storage.from_(BUCKET_NAME)
+        for start in range(0, len(paths), 100):
+            chunk = paths[start : start + 100]
+            try:
+                bucket.remove(chunk)
+            except Exception as exc:
+                message = str(exc).lower()
+                if "not found" in message or "404" in message:
+                    continue
+                raise
+
+    def _select_all(self, columns: str, **filters: str) -> list[dict]:
+        rows: list[dict] = []
+        start = 0
+        while True:
+            query = self.client.table(TABLE_NAME).select(columns)
+            for key, value in filters.items():
+                query = query.eq(key, value)
+            result = query.range(start, start + _PAGE_SIZE - 1).execute()
+            batch = list(result.data or [])
+            rows.extend(batch)
+            if len(batch) < _PAGE_SIZE:
+                return rows
+            start += _PAGE_SIZE

@@ -148,11 +148,18 @@ The repo still contains a leftover `create-next-app` scaffold (`src/`, `package.
 
 ## VIN Documents
 
-Scan reports and other repair-order files, stored in a folder named for the VIN. PDF, Excel (.xlsx), JPEG, and HEIC. Anyone who can open the page can open any file. The search box takes a full or partial VIN, or a repair order number. Only an admin signed in with `APP_PASSWORD` can delete a file, and only after confirming. Parts managers and technicians have no delete button. A file is removed after 24 months have passed from its repair order date (not the upload date).
+Scan reports, pictures, and other repair-order files, stored in a folder named for the VIN. PDF, Excel (.xlsx), JPEG, PNG, and HEIC, up to 200 MB each. The page has three tabs. **Search** opens first: a VIN or repair order number, then preview and download. **Upload** takes one VIN, one repair order, and one document type, and can save several files or pictures in that same upload. **Library** lists every file already stored, newest first, filtered by document type. Anyone who can open the page can open any file. Only an admin signed in with `APP_PASSWORD` can delete a file, and only after confirming. Parts managers, technicians, advisors, and the warranty admin have no delete button. A file is removed after 24 months have passed from its repair order date (not the upload date).
 
 On an existing Supabase project, run `supabase/vin_documents.sql` once in the SQL Editor. That creates the `vin_documents` table, the private `vin-documents` storage bucket, and a purge function. It does not delete anything and it does not turn on a schedule. Then run `supabase/vin_documents_document_type.sql` before rebooting the app. That adds the required document type column (existing rows become Misc Documents) and raises the bucket file size limit to 200 MB. A new project that runs `supabase/schema.sql` already includes both scripts. `supabase/vin_documents_repair_order_index.sql` is optional. Repair order search works without it. This project is on the Pro plan and the project-wide Storage upload limit is already 200 MB. A Free plan project is capped at 50 MB, so files larger than that would still be rejected there.
 
-Technicians sign in with `TECHNICIAN_PASSWORD` and only see this page. `APP_PASSWORD` still opens the rest of the app, including this page. Set the technician password to a different value from `APP_PASSWORD` and `PARTS_MANAGER_PASSWORD`.
+Technicians, advisors, and the warranty admin sign in and land on this page. They do not get the other pages. Add these lines at the top level of Streamlit secrets. Each password must be different. If a line is missing, the other passwords still work:
+
+```toml
+ADVISOR_PASSWORD = "choose-a-different-advisor-password"
+WARRANTY_ADMIN_PASSWORD = "choose-a-different-warranty-admin-password"
+```
+
+`TECHNICIAN_PASSWORD` is unchanged and still opens only this page. `APP_PASSWORD` still opens the rest of the app, including this page. `PARTS_MANAGER_PASSWORD` still opens Parts, Reports, and this page.
 
 Opening the page runs the cleanup once per signed-in session and deletes a file only when its repair order date is at least 24 months ago. The optional `pg_cron` lines in `supabase/vin_documents.sql` stay commented out. Uncomment them only if you also want Postgres to delete expired rows on a schedule. Streamlit Cloud does not run that schedule for you.
 

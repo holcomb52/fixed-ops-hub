@@ -10,15 +10,21 @@ from unittest.mock import patch
 from lib.app_auth import (
     PARTS_MANAGER_PAGES,
     ROLE_ADMIN,
+    ROLE_ADVISOR,
     ROLE_PARTS_MANAGER,
     ROLE_TECHNICIAN,
+    ROLE_WARRANTY_ADMIN,
     TECHNICIAN_PAGES,
     allowed_pages,
+    auth_enabled,
     clamp_nav_page,
+    current_user_label,
     default_page_for_role,
+    is_vin_only_role,
     needs_password_warning,
     resolve_login,
     session_may_proceed,
+    _match_password,
     _secret,
 )
 
@@ -124,6 +130,116 @@ class AppAuthTests(unittest.TestCase):
         self.assertIn("vin_documents", app_src)
         self.assertIn("allowed_pages()", app_src)
         self.assertIn("clamp_nav_page", app_src)
+
+    def test_advisor_and_warranty_admin_only_reach_vin_documents(self):
+        role, label = resolve_login(
+            "advisor-secret",
+            admin_password="boss",
+            parts_manager_password="parts",
+            technician_password="tech",
+            advisor_password="advisor-secret",
+            advisor_label="Advisor",
+        )
+        self.assertEqual(role, ROLE_ADVISOR)
+        self.assertEqual(label, "Advisor")
+        role, label = resolve_login(
+            "warranty-secret",
+            admin_password="boss",
+            warranty_admin_password="warranty-secret",
+            warranty_admin_label="Warranty Admin",
+        )
+        self.assertEqual(role, ROLE_WARRANTY_ADMIN)
+        self.assertEqual(label, "Warranty Admin")
+        self.assertIsNone(
+            resolve_login(
+                "advisor-secret",
+                admin_password="boss",
+                advisor_password="",
+                warranty_admin_password="",
+            )
+        )
+        self.assertIsNone(resolve_login("   ", advisor_password="advisor-secret"))
+        for role in (ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_WARRANTY_ADMIN):
+            self.assertTrue(is_vin_only_role(role))
+            self.assertEqual(allowed_pages(role), ["VIN Documents"])
+            self.assertEqual(default_page_for_role(role), "VIN Documents")
+            self.assertEqual(clamp_nav_page("VIN Documents", role), "VIN Documents")
+            for blocked in ("Home", "Payroll", "Warranty", "Warranty Audit", "Parts", "Reports"):
+                self.assertEqual(clamp_nav_page(blocked, role), "VIN Documents")
+                self.assertNotIn(blocked, allowed_pages(role))
+        self.assertFalse(is_vin_only_role(ROLE_ADMIN))
+        self.assertFalse(is_vin_only_role(ROLE_PARTS_MANAGER))
+        self.assertIn("Home", allowed_pages(ROLE_ADMIN))
+        self.assertEqual(default_page_for_role(ROLE_PARTS_MANAGER), "Parts")
+
+    def test_shared_password_prefers_technician_over_the_new_roles(self):
+        role, _label = resolve_login(
+            "same",
+            technician_password="same",
+            advisor_password="same",
+            warranty_admin_password="same",
+        )
+        self.assertEqual(role, ROLE_TECHNICIAN)
+        role, _label = resolve_login(
+            "same",
+            advisor_password="same",
+            warranty_admin_password="same",
+        )
+        self.assertEqual(role, ROLE_ADVISOR)
+
+    def test_vin_only_roles_skip_the_page_menu(self):
+        app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        auth_src = (Path(__file__).resolve().parent.parent / "lib" / "app_auth.py").read_text()
+        self.assertIn("vin_only = is_vin_only_role()", app_src)
+        self.assertIn("Signed in as", app_src)
+        menu_at = app_src.index("if not vin_only:")
+        nav_at = app_src.index("sidebar-nav-list")
+        sign_out_at = app_src.index('st.button("Sign out"')
+        self.assertLess(menu_at, nav_at)
+        self.assertLess(nav_at, sign_out_at)
+        self.assertIn("nav_page = default_page_for_role(role)", auth_src)
+
+    def test_missing_role_secrets_do_not_break_login(self):
+        secrets = {"APP_PASSWORD": "boss", "TECHNICIAN_PASSWORD": "tech-secret"}
+
+        class _Secrets(dict):
+            def get(self, key, default=""):
+                return dict.get(self, key, default)
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("lib.app_auth.st") as fake_st:
+                fake_st.secrets = _Secrets(secrets)
+                fake_st.session_state = {
+                    "fixed_ops_role": ROLE_ADVISOR,
+                    "fixed_ops_user_label": "Advisor",
+                }
+                self.assertEqual(_secret("ADVISOR_PASSWORD"), "")
+                self.assertEqual(_secret("WARRANTY_ADMIN_PASSWORD"), "")
+                self.assertTrue(auth_enabled())
+                self.assertEqual(_match_password("boss"), (ROLE_ADMIN, "Admin"))
+                self.assertEqual(_match_password("tech-secret")[0], ROLE_TECHNICIAN)
+                self.assertIsNone(_match_password("advisor-secret"))
+                self.assertEqual(current_user_label(), "Advisor")
+
+                fake_st.secrets = _Secrets({"ADVISOR_PASSWORD": "advisor-secret"})
+                fake_st.session_state = {
+                    "fixed_ops_role": ROLE_WARRANTY_ADMIN,
+                    "fixed_ops_user_label": "Warranty Admin",
+                }
+                self.assertTrue(auth_enabled())
+                self.assertEqual(
+                    _match_password("advisor-secret"),
+                    (ROLE_ADVISOR, "Advisor"),
+                )
+                self.assertEqual(current_user_label(), "Warranty Admin")
+
+                class _BrokenSecrets:
+                    def get(self, key, default=""):
+                        raise Exception("no secrets file")
+
+                fake_st.secrets = _BrokenSecrets()
+                self.assertEqual(_secret("WARRANTY_ADMIN_PASSWORD"), "")
+                self.assertEqual(_secret("ADVISOR_PASSWORD"), "")
 
     def test_env_secret_wins_over_empty_streamlit_secrets(self):
         with patch.dict(os.environ, {"APP_PASSWORD": "env-boss"}, clear=False):

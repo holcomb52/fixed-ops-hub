@@ -265,7 +265,8 @@ def documents_matching_repair_order(
 def assert_can_delete_vin_document(role: str) -> None:
     """Refuse every role except the admin password login.
 
-    Parts manager and technician must fail here even if a button called delete.
+    Parts manager, technician, advisor, and warranty admin must fail here
+    even if a button called delete.
     """
     if role != ROLE_ADMIN:
         raise VinDocumentError("Only an admin can delete a file.")
@@ -402,6 +403,42 @@ def document_sort_key(document: VinDocument) -> tuple:
         document.original_filename.lower(),
         document.id,
     )
+
+
+def library_sort_key(document: VinDocument) -> tuple:
+    """Newest upload first. Ties break on VIN, then filename, then id."""
+    uploaded = document.uploaded_at
+    if uploaded.tzinfo is None:
+        uploaded = uploaded.replace(tzinfo=timezone.utc)
+    else:
+        uploaded = uploaded.astimezone(timezone.utc)
+    return (
+        -uploaded.timestamp(),
+        document.vin,
+        document.original_filename.lower(),
+        document.id,
+    )
+
+
+def group_documents_for_library(
+    documents: Sequence[VinDocument],
+    document_type: str | None = None,
+) -> list[tuple[str, list[VinDocument]]]:
+    """Group the library by document type, newest file first.
+
+    The group whose newest file was uploaded most recently comes first.
+    Files inside a group are newest first. A type filter keeps that one group.
+    """
+    shown = filter_documents_by_type(documents, document_type)
+    grouped: dict[str, list[VinDocument]] = {}
+    for document in shown:
+        grouped.setdefault(document.document_type, []).append(document)
+    groups: list[tuple[str, list[VinDocument]]] = []
+    for name, items in grouped.items():
+        ordered = sorted(items, key=library_sort_key)
+        groups.append((name, ordered))
+    groups.sort(key=lambda item: library_sort_key(item[1][0]))
+    return groups
 
 
 def filter_documents_by_type(
@@ -604,6 +641,10 @@ class MemoryVinDocumentStore:
     def list_vins(self) -> list[str]:
         return sorted({document.vin for document in self._documents})
 
+    def list_all(self) -> list[VinDocument]:
+        """Every file in the vault, newest upload first."""
+        return sorted(self._documents, key=library_sort_key)
+
     def list_for_vin(self, vin: str) -> list[VinDocument]:
         key = normalize_vin(vin)
         return sorted(
@@ -687,12 +728,29 @@ def _content_type(filename: str, kind: str) -> str:
         return "application/pdf"
     if kind == "jpeg":
         return "image/jpeg"
+    if kind == "png":
+        return "image/png"
     if kind == "heic":
         return "image/heic"
     suffix = Path(filename).suffix.lower()
     if suffix == ".xlsm":
         return "application/vnd.ms-excel.sheet.macroEnabled.12"
     return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+# Extensions the upload form offers. PNG is included so phone screenshots
+# and shop photos do not have to be converted first.
+_EXTENSION_KIND = {
+    ".pdf": "pdf",
+    ".xlsx": "xlsx",
+    ".xlsm": "xlsx",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".png": "png",
+    ".heic": "heic",
+    ".heif": "heic",
+}
+UPLOAD_EXTENSIONS: tuple[str, ...] = tuple(suffix[1:] for suffix in _EXTENSION_KIND)
 
 
 def _detect_kind(filename: str, data: bytes) -> str:
@@ -702,21 +760,15 @@ def _detect_kind(filename: str, data: bytes) -> str:
             "Save this spreadsheet as .xlsx and upload that file. "
             "Excel 97-2003 .xls files are not stored."
         )
-    expected = {
-        ".pdf": "pdf",
-        ".xlsx": "xlsx",
-        ".xlsm": "xlsx",
-        ".jpg": "jpeg",
-        ".jpeg": "jpeg",
-        ".heic": "heic",
-        ".heif": "heic",
-    }.get(suffix)
+    expected = _EXTENSION_KIND.get(suffix)
     if expected is None:
-        raise VinDocumentError("Upload a PDF, Excel workbook (.xlsx), JPEG, or HEIC file.")
+        raise VinDocumentError("Upload a PDF, Excel workbook (.xlsx), JPEG, PNG, or HEIC file.")
     if expected == "pdf" and not data.startswith(b"%PDF"):
         raise VinDocumentError(f"{filename} is not a PDF.")
     if expected == "jpeg" and not data.startswith(b"\xff\xd8\xff"):
         raise VinDocumentError(f"{filename} is not a JPEG.")
+    if expected == "png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise VinDocumentError(f"{filename} is not a PNG.")
     if expected == "heic" and not _is_heif(data):
         raise VinDocumentError(f"{filename} is not a HEIC image.")
     if expected == "xlsx" and not data.startswith(b"PK"):

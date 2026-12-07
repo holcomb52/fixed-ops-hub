@@ -32,11 +32,18 @@ from lib.vin_document_store import (
     UPLOAD_TIMEOUT_SECONDS,
     SupabaseVinDocumentStore,
 )
-from lib.app_auth import ROLE_ADMIN, ROLE_PARTS_MANAGER, ROLE_TECHNICIAN
+from lib.app_auth import (
+    ROLE_ADMIN,
+    ROLE_ADVISOR,
+    ROLE_PARTS_MANAGER,
+    ROLE_TECHNICIAN,
+    ROLE_WARRANTY_ADMIN,
+)
 from lib.vin_documents import (
     DOCUMENT_TYPES,
     MAX_UPLOAD_BYTES,
     PREVIEW_SKIP_BYTES,
+    UPLOAD_EXTENSIONS,
     MemoryVinDocumentStore,
     VinDocumentError,
     add_months,
@@ -46,6 +53,7 @@ from lib.vin_documents import (
     export_pdf_filename,
     file_too_large_message,
     filter_documents_by_type,
+    group_documents_for_library,
     is_eligible_for_removal,
     prepare_new_document,
     repair_order_matches,
@@ -88,6 +96,12 @@ def _pdf(text: str, second: str = "") -> bytes:
 def _jpeg(name_color=(180, 20, 20)) -> bytes:
     buffer = BytesIO()
     Image.new("RGB", (40, 30), name_color).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def _png() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (32, 24), (20, 160, 40)).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
@@ -1081,7 +1095,15 @@ class VinDeleteTests(unittest.TestCase):
             repair_order_number="580319",
             document_type="Scan Report",
         )
-        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN, "", "Admin", None):
+        for role in (
+            ROLE_PARTS_MANAGER,
+            ROLE_TECHNICIAN,
+            ROLE_ADVISOR,
+            ROLE_WARRANTY_ADMIN,
+            "",
+            "Admin",
+            None,
+        ):
             with self.subTest(role=role):
                 with self.assertRaises(VinDocumentError) as caught:
                     store.delete(victim, role=role)
@@ -1111,7 +1133,7 @@ class VinDeleteTests(unittest.TestCase):
         )
         client = _DeleteClient()
         store = SupabaseVinDocumentStore(client)
-        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN):
+        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_WARRANTY_ADMIN):
             with self.subTest(role=role):
                 with self.assertRaises(VinDocumentError) as caught:
                     store.delete(document, role=role)
@@ -1190,7 +1212,7 @@ class VinFolderUiTests(unittest.TestCase):
         labels = [button.label for button in app.button]
         self.assertNotIn("Delete", labels)
         self.assertNotIn("Hide preview", labels)
-        self.assertEqual(labels.count("View / download"), 2)
+        self.assertEqual(labels.count("View / download"), 4)
         self.assertIn("There is no delete button.", _ui_text(app))
         self.assertNotIn("Only an admin can delete", _ui_text(app))
         self.assertEqual(len(app.checkbox), 2)
@@ -1242,23 +1264,31 @@ class VinFolderUiTests(unittest.TestCase):
         self.harness.ro_filter = "580317"
         app = _run_vin_ui()
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("alpha-scan.pdf", text)
-        self.assertNotIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.alpha.id}", keys)
+        self.assertNotIn(f"vin_view_{self.beta.id}", keys)
+        self.assertIn(f"vin_lib_view_{self.beta.id}", keys)
         self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
         self.assertIn("There is no delete button.", text)
         self.assertNotIn("Delete", [button.label for button in app.button])
 
         app.button(key="vin_ro_show_all_btn").click().run(timeout=90)
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("alpha-scan.pdf", text)
         self.assertIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.beta.id}", keys)
         self.assertEqual(text.count("Matches this repair order search."), 1)
         self.assertIn("Show only the matching repair order", [button.label for button in app.button])
 
         app.button(key="vin_ro_show_matches_btn").click().run(timeout=90)
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("alpha-scan.pdf", text)
-        self.assertNotIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.alpha.id}", keys)
+        self.assertNotIn(f"vin_view_{self.beta.id}", keys)
+        self.assertIn(f"vin_lib_view_{self.beta.id}", keys)
 
     def test_ro_search_can_show_all_files_and_return_to_the_match(self):
         """Search must set the flag and then draw the buttons without a key clash."""
@@ -1269,30 +1299,36 @@ class VinFolderUiTests(unittest.TestCase):
         next(button for button in app.button if button.label == "Open folder").click().run(timeout=90)
         self.assertEqual(len(app.exception), 0)
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
         self.assertIn("alpha-scan.pdf", text)
-        self.assertNotIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.alpha.id}", keys)
+        self.assertNotIn(f"vin_view_{self.beta.id}", keys)
 
         app.button(key="vin_ro_show_all_btn").click().run(timeout=90)
         self.assertEqual(len(app.exception), 0)
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("alpha-scan.pdf", text)
         self.assertIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.beta.id}", keys)
         self.assertIn("Showing every file for this VIN.", text)
 
         app.button(key="vin_ro_show_matches_btn").click().run(timeout=90)
         self.assertEqual(len(app.exception), 0)
         text = _ui_text(app)
+        keys = [button.key for button in app.button]
         self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
         self.assertIn("alpha-scan.pdf", text)
-        self.assertNotIn("beta-photo.jpg", text)
+        self.assertIn(f"vin_view_{self.alpha.id}", keys)
+        self.assertNotIn(f"vin_view_{self.beta.id}", keys)
 
     def test_admin_delete_asks_before_removing_the_file(self):
         self.harness.role = ROLE_ADMIN
         app = _run_vin_ui()
         self.assertIn("Only an admin can delete a file, and that delete is permanent.", _ui_text(app))
         self.assertNotIn("There is no delete button.", _ui_text(app))
-        self.assertEqual([button.label for button in app.button].count("Delete"), 2)
+        self.assertEqual([button.label for button in app.button].count("Delete"), 4)
 
         app.button(key=f"vin_del_{self.alpha.id}").click().run(timeout=90)
         confirm = app.button(key=f"vin_del_yes_{self.alpha.id}")
@@ -1305,8 +1341,174 @@ class VinFolderUiTests(unittest.TestCase):
         self.assertEqual([item.id for item in self.store.list_for_vin(VIN_A)], [self.beta.id])
         with self.assertRaises(VinDocumentError):
             self.store.download(self.alpha.storage_path)
-        self.assertEqual([button.label for button in app.button].count("Delete"), 1)
+        self.assertEqual([button.label for button in app.button].count("Delete"), 2)
         self.assertNotIn("Yes, permanently delete alpha-scan.pdf", _ui_text(app))
+
+    def test_tabs_library_and_shop_roles_cannot_delete(self):
+        self.harness.role = ROLE_ADVISOR
+        app = _run_vin_ui()
+        self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library"])
+        self.assertNotIn("Delete", [button.label for button in app.button])
+        self.assertIn("There is no delete button.", _ui_text(app))
+        self.assertIn("Signed in as", (Path(__file__).resolve().parent.parent / "app.py").read_text())
+        keys = [button.key for button in app.button if button.key]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertIn(f"vin_view_{self.alpha.id}", keys)
+        self.assertIn(f"vin_lib_view_{self.alpha.id}", keys)
+        self.assertIn(f"vin_lib_view_{self.beta.id}", keys)
+        uploader = app.file_uploader[0]
+        self.assertTrue(uploader.accept_multiple_files)
+        allowed = {ext.lstrip(".") for ext in uploader.allowed_type}
+        for ext in ("jpg", "jpeg", "png", "heic", "heif", "pdf"):
+            self.assertIn(ext, allowed)
+        labels = [box.label for box in app.text_input]
+        self.assertIn("VIN", labels)
+        self.assertIn("VIN or repair order number", labels)
+        self.assertIn("Repair order number", labels)
+        self.assertEqual(app.selectbox(key="vin_lib_type_filter").label, "Filter by document type")
+        self.assertIn("VIN " + VIN_A, _ui_text(app))
+
+    def test_upload_tab_saves_several_pictures_for_one_repair_order(self):
+        self.harness.role = ROLE_WARRANTY_ADMIN
+        self.harness.open_folder = False
+        app = _run_vin_ui()
+        self.assertNotIn("Delete", [button.label for button in app.button])
+        app.file_uploader[0].set_value(
+            [
+                ("left.png", _png(), "image/png"),
+                ("right.jpg", _jpeg(), "image/jpeg"),
+            ]
+        )
+        app.text_input(key="vin_upload_vin").set_value(VIN_B)
+        app.selectbox(key="vin_upload_document_type").set_value("Pictures")
+        app.date_input(key="vin_upload_ro_date").set_value(date(2026, 4, 2))
+        app.text_input(key="vin_upload_ro_number").set_value("580500")
+        submit = next(button for button in app.form_submit_button if button.label == "Add files")
+        submit.click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        saved = self.store.list_for_vin(VIN_B)
+        self.assertEqual(
+            sorted(item.original_filename for item in saved),
+            ["left.png", "right.jpg"],
+        )
+        self.assertTrue(
+            all(
+                item.repair_order_number == "580500" and item.document_type == "Pictures"
+                for item in saved
+            )
+        )
+        self.assertIn(f"Added 2 file(s) to {VIN_B}.", _ui_text(app))
+        self.assertIn("left.png", _ui_text(app))
+
+
+class PictureAndLibraryTests(unittest.TestCase):
+    def test_png_and_several_pictures_share_one_repair_order(self):
+        self.assertEqual(
+            UPLOAD_EXTENSIONS,
+            ("pdf", "xlsx", "xlsm", "jpg", "jpeg", "png", "heic", "heif"),
+        )
+        store = MemoryVinDocumentStore()
+        saved = []
+        for name, data in (
+            ("left.jpg", _jpeg()),
+            ("dent.png", _png()),
+            ("wheel.heic", _heic()),
+        ):
+            saved.append(
+                store.upload(
+                    vin=VIN_A,
+                    filename=name,
+                    data=data,
+                    repair_order_date=date(2026, 4, 2),
+                    repair_order_number="580317",
+                    document_type="Pictures",
+                )
+            )
+        self.assertEqual(saved[1].content_type, "image/png")
+        folder = store.list_for_vin(VIN_A)
+        self.assertEqual(len(folder), 3)
+        self.assertTrue(
+            all(
+                item.vin == VIN_A
+                and item.repair_order_number == "580317"
+                and item.document_type == "Pictures"
+                for item in folder
+            )
+        )
+        with self.assertRaises(VinDocumentError) as caught:
+            prepare_new_document(
+                vin=VIN_A,
+                filename="dent.png",
+                data=b"not-a-png",
+                repair_order_date=date(2026, 4, 2),
+                repair_order_number="580317",
+                document_type="Pictures",
+            )
+        self.assertIn("is not a PNG", str(caught.exception))
+        exported = export_selected_to_pdf(
+            [ExportItem("dent.png", "image/png", _png(), "Pictures")]
+        )
+        self.assertIn("dent.png", _text(exported))
+        self.assertIn("Pictures", _text(exported))
+        self.assertGreaterEqual(_pages(exported), 2)
+
+    def test_library_is_newest_first_and_grouped_by_type(self):
+        store = MemoryVinDocumentStore()
+        older = store.upload(
+            vin=VIN_A,
+            filename="old.jpg",
+            data=_jpeg(),
+            repair_order_date=date(2026, 1, 2),
+            repair_order_number="1",
+            document_type="Pictures",
+            uploaded_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+        newer = store.upload(
+            vin=VIN_A,
+            filename="new.pdf",
+            data=_pdf("NEW"),
+            repair_order_date=date(2026, 6, 2),
+            repair_order_number="2",
+            document_type="Scan Report",
+            uploaded_at=datetime(2026, 6, 2, tzinfo=timezone.utc),
+        )
+        mid = store.upload(
+            vin=VIN_A,
+            filename="mid.png",
+            data=_png(),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="3",
+            document_type="Pictures",
+            uploaded_at=datetime(2026, 3, 2, tzinfo=timezone.utc),
+        )
+        other = store.upload(
+            vin=VIN_B,
+            filename="note.pdf",
+            data=_pdf("NOTE"),
+            repair_order_date=date(2026, 5, 2),
+            repair_order_number="4",
+            document_type="Misc Documents",
+            uploaded_at=datetime(2026, 5, 2, tzinfo=timezone.utc),
+        )
+        listing = store.list_all()
+        self.assertEqual([item.id for item in listing], [newer.id, other.id, mid.id, older.id])
+        groups = group_documents_for_library(listing)
+        self.assertEqual(
+            [name for name, _items in groups],
+            ["Scan Report", "Misc Documents", "Pictures"],
+        )
+        pictures = dict(groups)["Pictures"]
+        self.assertEqual([item.id for item in pictures], [mid.id, older.id])
+        only = group_documents_for_library(listing, "Pictures")
+        self.assertEqual([name for name, _items in only], ["Pictures"])
+        self.assertEqual([item.vin for item in dict(groups)["Misc Documents"]], [VIN_B])
+
+        rows = [document_to_row(older), document_to_row(newer)]
+        client = _IndexClient(rows)
+        remote = SupabaseVinDocumentStore(client).list_all()
+        self.assertEqual(client.table_name, "vin_documents")
+        self.assertIn("uploaded_at", client.columns)
+        self.assertEqual([item.id for item in remote], [newer.id, older.id])
 
 
 class _SignedClient:

@@ -311,13 +311,15 @@ def _render_repair_order_scope(documents: list[VinDocument]) -> list[VinDocument
             f"Showing every file for this VIN. "
             f"Files whose repair order number matches {query} are marked."
         )
-        if st.button("Show only the matching repair order", key="vin_ro_show_matches"):
+        if st.button("Show only the matching repair order", key="vin_ro_show_matches_btn"):
             st.session_state["vin_ro_show_all"] = False
             st.rerun()
         return documents
     matched = documents_matching_repair_order(documents, query)
     st.info(f"Showing {len(matched)} file(s) whose repair order number matches {query}.")
-    if st.button("Show all files for this VIN", key="vin_ro_show_all"):
+    # vin_ro_show_all is a flag, not a widget. A button key with that name
+    # crashes, because Streamlit will not let session_state set a button.
+    if st.button("Show all files for this VIN", key="vin_ro_show_all_btn"):
         st.session_state["vin_ro_show_all"] = True
         st.rerun()
     return matched

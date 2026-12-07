@@ -1248,15 +1248,42 @@ class VinFolderUiTests(unittest.TestCase):
         self.assertIn("There is no delete button.", text)
         self.assertNotIn("Delete", [button.label for button in app.button])
 
-        app.button(key="vin_ro_show_all").click().run(timeout=90)
+        app.button(key="vin_ro_show_all_btn").click().run(timeout=90)
         text = _ui_text(app)
         self.assertIn("alpha-scan.pdf", text)
         self.assertIn("beta-photo.jpg", text)
         self.assertEqual(text.count("Matches this repair order search."), 1)
         self.assertIn("Show only the matching repair order", [button.label for button in app.button])
 
-        app.button(key="vin_ro_show_matches").click().run(timeout=90)
+        app.button(key="vin_ro_show_matches_btn").click().run(timeout=90)
         text = _ui_text(app)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertNotIn("beta-photo.jpg", text)
+
+    def test_ro_search_can_show_all_files_and_return_to_the_match(self):
+        """Search must set the flag and then draw the buttons without a key clash."""
+        self.harness.open_folder = False
+        self.harness.ro_filter = ""
+        app = _run_vin_ui()
+        app.text_input(key="vin_search_text").set_value("580317")
+        next(button for button in app.button if button.label == "Open folder").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        text = _ui_text(app)
+        self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertNotIn("beta-photo.jpg", text)
+
+        app.button(key="vin_ro_show_all_btn").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        text = _ui_text(app)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertIn("beta-photo.jpg", text)
+        self.assertIn("Showing every file for this VIN.", text)
+
+        app.button(key="vin_ro_show_matches_btn").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        text = _ui_text(app)
+        self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
         self.assertIn("alpha-scan.pdf", text)
         self.assertNotIn("beta-photo.jpg", text)
 

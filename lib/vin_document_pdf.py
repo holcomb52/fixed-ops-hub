@@ -18,12 +18,14 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from io import BytesIO
-from typing import Sequence
+from typing import Iterable
 from xml.sax.saxutils import escape
 
 from openpyxl import load_workbook
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
+
+from lib.vin_documents import PREVIEW_SKIP_BYTES, format_byte_size
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib.styles import ParagraphStyle
@@ -36,6 +38,10 @@ MAX_EXCEL_ROWS = 400
 MAX_EXCEL_COLS = 40
 EXCEL_COLS_PER_CHUNK = 8
 CELL_CHAR_LIMIT = 500
+EXPORT_TOTAL_LIMIT_BYTES = 200 * 1024 * 1024
+EXCEL_EXPORT_MAX_BYTES = 30 * 1024 * 1024
+MAX_IMAGE_EDGE = 1600
+_MAX_IMAGE_PIXELS = 40_000_000
 PDF_PREVIEW_PAGE_LIMIT = 10
 
 _CELL_STYLE = ParagraphStyle(
@@ -59,23 +65,74 @@ class PdfExportError(ValueError):
 
 
 class ExportItem:
-    def __init__(self, filename: str, content_type: str, data: bytes) -> None:
+    def __init__(
+        self,
+        filename: str,
+        content_type: str,
+        data: bytes,
+        document_type: str = "",
+    ) -> None:
         self.filename = filename
         self.content_type = content_type
         self.data = data
+        self.document_type = document_type or ""
 
 
-def export_selected_to_pdf(items: Sequence[ExportItem]) -> bytes:
-    """Concatenate only the given files, in list order, into one PDF."""
-    if not items:
-        raise PdfExportError("Select at least one file.")
+def export_too_large_message(total_bytes: int) -> str:
+    return (
+        f"The selected files are {format_byte_size(total_bytes)} together. "
+        f"An export can include up to {format_byte_size(EXPORT_TOTAL_LIMIT_BYTES)}. "
+        "Choose a smaller set."
+    )
+
+
+def inline_preview_allowed(content_type: str, filename: str, byte_size: int) -> bool:
+    """PDF and Excel files over the preview limit are not rendered on the page."""
+    if byte_size <= PREVIEW_SKIP_BYTES:
+        return True
+    kind = _kind_for(ExportItem(filename or "", content_type or "", b""))
+    return kind not in {"pdf", "excel"}
+
+
+def export_selected_to_pdf(items: Iterable[ExportItem]) -> bytes:
+    """Concatenate only the given files, in list order, into one PDF.
+
+    ``items`` may be a list or a one-pass iterator. Each file's bytes are
+    released after that file is added. A selection over 200 MB is refused
+    before the PDF is returned. Image frames are reduced to fit a letter page.
+    """
     writer = PdfWriter()
+    count = 0
+    total = 0
     for item in items:
+        count += 1
+        size = len(item.data or b"")
+        total += size
+        if total > EXPORT_TOTAL_LIMIT_BYTES:
+            raise PdfExportError(export_too_large_message(total))
         try:
+            if _kind_for(item) == "excel" and size > EXCEL_EXPORT_MAX_BYTES:
+                raise PdfExportError(
+                    f"{item.filename} is {format_byte_size(size)}. "
+                    "Excel files this large are not converted. Download the original file instead."
+                )
+            if item.document_type:
+                _append_pdf(writer, _cover_page(item.document_type, item.filename), item.filename)
             rendered = render_file_to_pdf(item)
             _append_pdf(writer, rendered, item.filename)
         except PdfExportError as exc:
+            message = str(exc)
+            if item.filename and message.startswith(str(item.filename)):
+                raise
             raise PdfExportError(f"{item.filename}: {exc}") from exc
+        except Exception as exc:
+            raise PdfExportError(
+                f"{item.filename}: This file could not be added to the PDF."
+            ) from exc
+        finally:
+            item.data = b""
+    if count == 0:
+        raise PdfExportError("Select at least one file.")
     if len(writer.pages) == 0:
         raise PdfExportError("The selected files did not produce any PDF pages.")
     buffer = BytesIO()
@@ -88,9 +145,9 @@ def render_file_to_pdf(item: ExportItem) -> bytes:
     if kind == "pdf":
         return item.data
     if kind == "image":
-        return _images_to_pdf(item.data, item.filename)
+        return _images_to_pdf(item.data, _section_label(item.filename, item.document_type))
     if kind == "excel":
-        return _excel_to_pdf(item.data, item.filename)
+        return _excel_to_pdf(item.data, item.filename, item.document_type)
     raise PdfExportError("This file type cannot be exported.")
 
 
@@ -100,7 +157,28 @@ def heic_to_jpeg(data: bytes) -> bytes:
     if not frames:
         raise PdfExportError("This HEIC image could not be read.")
     buffer = BytesIO()
-    _rgb_frame(frames[0]).save(buffer, format="JPEG", quality=85)
+    downscale_image(_rgb_frame(frames[0])).save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue()
+
+
+def downscale_image(image: Image.Image, max_edge: int = MAX_IMAGE_EDGE) -> Image.Image:
+    """Shrink a picture so a large photo does not bloat the PDF or the browser."""
+    if max(image.size) <= max_edge:
+        return image
+    resized = image.copy()
+    resized.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    return resized
+
+
+def image_for_preview(data: bytes) -> bytes:
+    """Bytes for an on-page picture. Small JPEGs are returned unchanged."""
+    if len(data) <= 1_500_000 and data.startswith(b"\xff\xd8\xff"):
+        return data
+    frames = _load_frames(data)
+    if not frames:
+        raise PdfExportError("This image could not be read.")
+    buffer = BytesIO()
+    downscale_image(_rgb_frame(frames[0])).save(buffer, format="JPEG", quality=80)
     return buffer.getvalue()
 
 
@@ -188,11 +266,32 @@ def _append_pdf(writer: PdfWriter, data: bytes, filename: str) -> None:
         writer.add_page(page)
 
 
+def _section_label(filename: str, document_type: str = "") -> str:
+    name = filename or "file"
+    if document_type:
+        return f"{document_type} — {name}"
+    return name
+
+
+def _cover_page(document_type: str, filename: str) -> bytes:
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=letter)
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.drawString(54, 720, document_type)
+    pdf.setFont("Helvetica", 11)
+    pdf.drawString(54, 696, (filename or "file")[:110])
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
 def _images_to_pdf(data: bytes, filename: str) -> bytes:
     try:
         frames = _load_frames(data)
     except PdfExportError:
         raise
+    except Image.DecompressionBombError as exc:
+        raise PdfExportError("This image is too large to export.") from exc
     except Exception as exc:
         raise PdfExportError("This image could not be read.") from exc
     if not frames:
@@ -222,7 +321,7 @@ def _images_to_pdf(data: bytes, filename: str) -> bytes:
         )
         pdf.setFillColor(colors.HexColor("#334155"))
         pdf.setFont("Helvetica", 8)
-        pdf.drawString(margin, 22, (filename or "image")[:140])
+        pdf.drawString(margin, 22, (filename or "image")[:180])
         pdf.showPage()
     pdf.save()
     return buffer.getvalue()
@@ -230,17 +329,24 @@ def _images_to_pdf(data: bytes, filename: str) -> bytes:
 
 def _load_frames(data: bytes) -> list[Image.Image]:
     _ensure_heif()
-    image = Image.open(BytesIO(data))
-    image = ImageOps.exif_transpose(image) or image
-    frame_count = int(getattr(image, "n_frames", 1) or 1)
-    frames: list[Image.Image] = []
-    for index in range(frame_count):
-        try:
-            image.seek(index)
-        except EOFError:
-            break
-        frames.append(image.copy())
-    return frames
+    previous_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
+    try:
+        image = Image.open(BytesIO(data))
+        image = ImageOps.exif_transpose(image) or image
+        frame_count = int(getattr(image, "n_frames", 1) or 1)
+        frames: list[Image.Image] = []
+        for index in range(frame_count):
+            try:
+                image.seek(index)
+            except EOFError:
+                break
+            frames.append(downscale_image(_rgb_frame(image.copy())))
+        return frames
+    except Image.DecompressionBombError as exc:
+        raise PdfExportError("This image is too large to export.") from exc
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_limit
 
 
 def _rgb_frame(image: Image.Image) -> Image.Image:
@@ -259,7 +365,7 @@ def _ensure_heif() -> None:
     register_heif_opener()
 
 
-def _excel_to_pdf(data: bytes, filename: str) -> bytes:
+def _excel_to_pdf(data: bytes, filename: str, document_type: str = "") -> bytes:
     try:
         workbook = load_workbook(BytesIO(data), data_only=False, read_only=True)
         cached = load_workbook(BytesIO(data), data_only=True, read_only=True)
@@ -270,7 +376,7 @@ def _excel_to_pdf(data: bytes, filename: str) -> bytes:
         cached_sheets = list(cached.worksheets)
         for index, sheet in enumerate(workbook.worksheets):
             values_sheet = cached_sheets[index] if index < len(cached_sheets) else None
-            part = _sheet_to_pdf(sheet, values_sheet, filename)
+            part = _sheet_to_pdf(sheet, values_sheet, filename, document_type)
             _append_pdf(writer, part, filename)
     finally:
         workbook.close()
@@ -282,7 +388,7 @@ def _excel_to_pdf(data: bytes, filename: str) -> bytes:
     return buffer.getvalue()
 
 
-def _sheet_to_pdf(sheet, values_sheet, filename: str) -> bytes:
+def _sheet_to_pdf(sheet, values_sheet, filename: str, document_type: str = "") -> bytes:
     grid, row_truncated, col_truncated, total_rows, total_cols = _sheet_grid(sheet, values_sheet)
     hidden = str(getattr(sheet, "sheet_state", "visible") or "visible") != "visible"
     title = sheet.title or "Sheet"
@@ -290,7 +396,7 @@ def _sheet_to_pdf(sheet, values_sheet, filename: str) -> bytes:
         title = f"{title} (hidden)"
     pagesize = landscape(letter) if (grid and len(grid[0]) > 4) else letter
     story = [
-        Paragraph(_xml(f"{filename} — {title}"), _HEADER_STYLE),
+        Paragraph(_xml(_section_label(f"{filename} — {title}", document_type)), _HEADER_STYLE),
         Spacer(1, 0.12 * inch),
     ]
     if not grid:

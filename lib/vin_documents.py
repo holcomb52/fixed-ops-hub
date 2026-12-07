@@ -6,8 +6,9 @@ the upload time — is the 24-month retention clock.
 
 Search still accepts a partial VIN: letters and numbers, spaces removed,
 uppercased, 1 to 32 characters. Saving a file requires the full VIN (exactly
-17 letters and digits, with I, O, and Q excluded), a repair order number, and
-a repair order date.
+17 letters and digits, with I, O, and Q excluded), a repair order number, a
+repair order date, and one of the eight document types. One type applies to
+every file in that upload. Each file may be up to 200 MB.
 """
 
 from __future__ import annotations
@@ -24,10 +25,28 @@ from typing import Iterable, Sequence
 from openpyxl import load_workbook
 
 RETENTION_MONTHS = 24
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+INLINE_DOWNLOAD_BYTES = 25 * 1024 * 1024
+PREVIEW_SKIP_BYTES = 15 * 1024 * 1024
+EXCEL_FULL_CHECK_BYTES = 8 * 1024 * 1024
 BUCKET_NAME = "vin-documents"
 TABLE_NAME = "vin_documents"
 SQL_FILE = Path(__file__).resolve().parent.parent / "supabase" / "vin_documents.sql"
+TYPE_SQL_FILE = (
+    Path(__file__).resolve().parent.parent / "supabase" / "vin_documents_document_type.sql"
+)
+DOCUMENT_TYPES: tuple[str, ...] = (
+    "Scan Report",
+    "Before Repair Scan Report",
+    "After Repair Scan Report",
+    "Vehicle Configuration Report",
+    "Before Repair Vehicle Configuration Report",
+    "After Repair Vehicle Configuration Report",
+    "Pictures",
+    "Misc Documents",
+)
+ALL_DOCUMENT_TYPES = "All types"
+_DOCUMENT_TYPE_RANK = {name: index for index, name in enumerate(DOCUMENT_TYPES)}
 
 _VIN_RE = re.compile(r"^[A-Z0-9]{1,32}$")
 _UPLOAD_VIN_CHARS_RE = re.compile(r"^[A-Z0-9]{17}$")
@@ -56,6 +75,7 @@ class VinDocument:
     vin: str
     repair_order_date: date
     repair_order_number: str | None
+    document_type: str
     original_filename: str
     content_type: str
     storage_path: str
@@ -74,6 +94,12 @@ class VinSearchResult:
 def vin_documents_sql() -> str:
     if SQL_FILE.exists():
         return SQL_FILE.read_text().strip()
+    return ""
+
+
+def vin_document_type_sql() -> str:
+    if TYPE_SQL_FILE.exists():
+        return TYPE_SQL_FILE.read_text().strip()
     return ""
 
 
@@ -192,12 +218,38 @@ def documents_for_export(
 
 
 def document_sort_key(document: VinDocument) -> tuple:
+    """Group by document type in list order, then by repair order date."""
     return (
+        _DOCUMENT_TYPE_RANK.get(document.document_type, len(DOCUMENT_TYPES)),
         document.repair_order_date,
         document.uploaded_at,
         document.original_filename.lower(),
         document.id,
     )
+
+
+def filter_documents_by_type(
+    documents: Sequence[VinDocument],
+    document_type: str | None,
+) -> list[VinDocument]:
+    """Keep folder order. ``All types`` and a blank value leave the list unchanged."""
+    if document_type is None or document_type == ALL_DOCUMENT_TYPES or not str(document_type).strip():
+        return list(documents)
+    chosen = clean_document_type(str(document_type))
+    return [document for document in documents if document.document_type == chosen]
+
+
+def export_pdf_filename(vin: str, documents: Sequence[VinDocument]) -> str:
+    """Use the document type in the download name when every file shares one type."""
+    types: list[str] = []
+    for document in documents:
+        if document.document_type not in types:
+            types.append(document.document_type)
+    if len(types) == 1 and types[0]:
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", types[0]).strip("-")
+        if slug:
+            return f"{vin}-{slug}.pdf"
+    return f"{vin}-documents.pdf"
 
 
 def clean_repair_order_number(value: str | None) -> str:
@@ -208,6 +260,46 @@ def clean_repair_order_number(value: str | None) -> str:
     if len(text) > 64:
         raise VinDocumentError("Repair order number must be 64 characters or fewer.")
     return text
+
+
+def clean_document_type(value: str | None) -> str:
+    """Return one of the eight labels. A blank or unknown value is rejected."""
+    text = " ".join((value or "").split())
+    if not text:
+        raise VinDocumentError("Choose a document type.")
+    if text not in _DOCUMENT_TYPE_RANK:
+        raise VinDocumentError("Choose a document type from the list.")
+    return text
+
+
+def stored_document_type(value: object) -> str:
+    """Read a stored label. A blank value is Misc Documents, matching the SQL default."""
+    text = " ".join(str(value or "").split())
+    if text in _DOCUMENT_TYPE_RANK:
+        return text
+    return "Misc Documents"
+
+
+def format_byte_size(size: int) -> str:
+    size = max(int(size), 0)
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def file_too_large_message(filename: str, size: int) -> str:
+    """Name the file and its size. Rounding must not hide a file that is over the limit."""
+    name = Path(filename or "").name or "file"
+    shown = format_byte_size(size)
+    if size > MAX_UPLOAD_BYTES and shown == format_byte_size(MAX_UPLOAD_BYTES):
+        precise = f"{size / (1024 * 1024):.2f} MB"
+        if precise == f"{MAX_UPLOAD_BYTES / (1024 * 1024):.2f} MB":
+            shown = f"{size:,} bytes"
+        else:
+            shown = precise
+    return f"{name} is {shown}. Each file must be 200 MB or smaller."
 
 
 def safe_filename(filename: str) -> str:
@@ -227,13 +319,14 @@ def prepare_new_document(
     data: bytes,
     repair_order_date: date | None,
     repair_order_number: str | None = None,
+    document_type: str | None = None,
     uploaded_at: datetime | None = None,
     document_id: str | None = None,
 ) -> VinDocument:
     """Validate an upload and build the metadata row. Does not store bytes.
 
-    A partial VIN and a blank repair order number are refused here, so both
-    stores fail before they write a file.
+    A partial VIN, a blank repair order number, a missing document type, and a
+    file over 200 MB are refused here, so both stores fail before they write.
     """
     normalized = normalize_vin(vin)
     error = validate_upload_vin(normalized)
@@ -242,15 +335,16 @@ def prepare_new_document(
     if not isinstance(repair_order_date, date):
         raise VinDocumentError("Repair order date is required.")
     ro_number = clean_repair_order_number(repair_order_number)
-    payload = bytes(data or b"")
+    chosen_type = clean_document_type(document_type)
+    payload = _payload_bytes(data)
     if not payload:
         raise VinDocumentError("That file is empty.")
     if len(payload) > MAX_UPLOAD_BYTES:
-        raise VinDocumentError("Each file must be 50 MB or smaller.")
+        raise VinDocumentError(file_too_large_message(filename, len(payload)))
     original = Path(filename or "").name.strip() or "file"
     kind = _detect_kind(original, payload)
     content_type = _content_type(original, kind)
-    if kind == "xlsx":
+    if kind == "xlsx" and len(payload) <= EXCEL_FULL_CHECK_BYTES:
         _assert_excel_readable(payload)
     doc_id = document_id or str(uuid.uuid4())
     stored_at = _as_utc(uploaded_at or datetime.now(timezone.utc))
@@ -259,6 +353,7 @@ def prepare_new_document(
         vin=normalized,
         repair_order_date=repair_order_date,
         repair_order_number=ro_number,
+        document_type=chosen_type,
         original_filename=original,
         content_type=content_type,
         storage_path=storage_object_path(normalized, doc_id, original),
@@ -273,6 +368,7 @@ def document_to_row(document: VinDocument) -> dict:
         "vin": document.vin,
         "repair_order_date": document.repair_order_date.isoformat(),
         "repair_order_number": document.repair_order_number,
+        "document_type": document.document_type,
         "original_filename": document.original_filename,
         "content_type": document.content_type,
         "storage_path": document.storage_path,
@@ -288,6 +384,7 @@ def row_to_document(row: dict) -> VinDocument:
         vin=normalize_vin(str(row.get("vin") or "")),
         repair_order_date=parse_stored_date(row.get("repair_order_date")),
         repair_order_number=str(ro_number).strip() if ro_number else None,
+        document_type=stored_document_type(row.get("document_type")),
         original_filename=str(row.get("original_filename") or ""),
         content_type=str(row.get("content_type") or ""),
         storage_path=str(row.get("storage_path") or ""),
@@ -311,15 +408,17 @@ class MemoryVinDocumentStore:
         data: bytes,
         repair_order_date: date | None,
         repair_order_number: str | None = None,
+        document_type: str | None = None,
         uploaded_at: datetime | None = None,
     ) -> VinDocument:
-        """Save one file, or refuse a partial VIN or a blank repair order number."""
+        """Save one file, or refuse it before anything is stored."""
         document = prepare_new_document(
             vin=vin,
             filename=filename,
             data=data,
             repair_order_date=repair_order_date,
             repair_order_number=repair_order_number,
+            document_type=document_type,
             uploaded_at=uploaded_at,
         )
         self._documents.append(document)
@@ -353,6 +452,15 @@ class MemoryVinDocumentStore:
                 kept.append(document)
         self._documents = kept
         return removed
+
+
+def _payload_bytes(data: bytes | bytearray | memoryview | None) -> bytes:
+    """Use the caller's bytes object instead of copying a large upload again."""
+    if isinstance(data, bytes):
+        return data
+    if data is None:
+        return b""
+    return bytes(data)
 
 
 def _as_utc(value: datetime) -> datetime:

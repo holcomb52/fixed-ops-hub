@@ -9,24 +9,36 @@ from io import BytesIO
 import streamlit as st
 from openpyxl import load_workbook
 
-from lib.page_ui import page_hero, section_title
+from lib.page_ui import html_text, page_hero, section_title
 from lib.supabase_client import get_supabase
 from lib.vin_document_pdf import (
     PDF_PREVIEW_PAGE_LIMIT,
+    EXPORT_TOTAL_LIMIT_BYTES,
     ExportItem,
     PdfExportError,
     export_selected_to_pdf,
+    export_too_large_message,
     heic_to_jpeg,
+    image_for_preview,
+    inline_preview_allowed,
     pdf_preview_pages,
 )
 from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
 from lib.vin_documents import (
+    ALL_DOCUMENT_TYPES,
+    DOCUMENT_TYPES,
+    INLINE_DOWNLOAD_BYTES,
     VinDocument,
     VinDocumentError,
+    clean_document_type,
     clean_repair_order_number,
     documents_for_export,
+    export_pdf_filename,
+    filter_documents_by_type,
+    format_byte_size,
     resolve_vin_search,
     validate_upload_vin,
+    vin_document_type_sql,
     vin_documents_sql,
 )
 
@@ -42,7 +54,7 @@ def render() -> None:
         unsafe_allow_html=True,
     )
     st.caption(
-        "PDF, Excel (.xlsx), JPEG, and HEIC. "
+        "PDF, Excel (.xlsx), JPEG, and HEIC, up to 200 MB each. "
         "Anyone signed in can open any file. "
         "A file is removed automatically 24 months after its repair order date. "
         "There is no delete button."
@@ -183,14 +195,29 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
             ),
             unsafe_allow_html=True,
         )
-        for document in documents:
-            _render_file(store, document)
-        _render_export(store, vin, documents)
+        type_filter = st.selectbox(
+            "Filter by document type",
+            options=(ALL_DOCUMENT_TYPES, *DOCUMENT_TYPES),
+            key=f"vin_type_filter_{vin}",
+        )
+        shown = filter_documents_by_type(documents, type_filter)
+        if type_filter != ALL_DOCUMENT_TYPES:
+            st.caption(f"{len(shown)} of {count} file(s) are {type_filter}.")
+        if not shown:
+            st.info(f"No {type_filter} files in this folder.")
+        else:
+            current_type = None
+            for document in shown:
+                if document.document_type != current_type:
+                    current_type = document.document_type
+                    st.markdown(f"**{html_text(current_type)}**")
+                _render_file(store, document)
+        _render_export(store, vin, shown)
 
     st.markdown(
         section_title(
             "Add files",
-            "Every file in this upload uses the same repair order date and repair order number. Both are required. Upload a different repair order separately.",
+            "Every file in this upload uses the same document type, repair order date, and repair order number. All three are required. Upload a different repair order separately.",
         ),
         unsafe_allow_html=True,
     )
@@ -203,16 +230,24 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
     with select_col:
         st.checkbox("Include", key=f"vin_sel_{document.id}")
     with name_col:
-        st.write(document.original_filename)
-        st.caption(f"{_size_label(document.byte_size)} · uploaded {document.uploaded_at:%m/%d/%Y}")
+        st.markdown(
+            f"{html_text(document.original_filename)} "
+            f'<span class="badge badge-live" style="text-transform:none;letter-spacing:0;font-size:0.72rem;">'
+            f"{html_text(document.document_type)}</span>",
+            unsafe_allow_html=True,
+        )
+        st.caption(f"{format_byte_size(document.byte_size)} · uploaded {document.uploaded_at:%m/%d/%Y}")
     with date_col:
         st.caption("Repair order date")
         st.write(document.repair_order_date.strftime("%m/%d/%Y"))
     with ro_col:
         st.caption("RO number")
         st.write(document.repair_order_number or "—")
+    too_large_for_page = document.byte_size > INLINE_DOWNLOAD_BYTES
     with action_col:
-        if st.button("View / download", key=f"vin_view_{document.id}"):
+        if too_large_for_page:
+            st.caption("Use the link below")
+        elif st.button("View / download", key=f"vin_view_{document.id}"):
             try:
                 payload = store.download(document.storage_path)
             except Exception as exc:
@@ -222,6 +257,14 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
                     "id": document.id,
                     "data": payload,
                 }
+    if too_large_for_page:
+        _open_in_new_tab(store, document)
+        st.caption(
+            f"This file is {format_byte_size(document.byte_size)}. "
+            "Use Open in new tab to download it. "
+            "Files over 25 MB are not loaded into this page."
+        )
+        return
     loaded = st.session_state.get("vin_loaded") or {}
     if loaded.get("id") == document.id and loaded.get("data"):
         st.download_button(
@@ -232,7 +275,17 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
             key=f"vin_save_{document.id}",
         )
         _open_in_new_tab(store, document)
-        _preview(document, loaded["data"])
+        if inline_preview_allowed(
+            document.content_type,
+            document.original_filename,
+            document.byte_size,
+        ):
+            _preview(document, loaded["data"])
+        else:
+            st.caption(
+                "This file is too large to preview here. "
+                "Save file downloads the original. Open in new tab opens it from storage."
+            )
 
 
 def _render_export(store: SupabaseVinDocumentStore, vin: str, documents: list[VinDocument]) -> None:
@@ -242,35 +295,48 @@ def _render_export(store: SupabaseVinDocumentStore, vin: str, documents: list[Vi
         if st.session_state.get(f"vin_sel_{document.id}")
     ]
     selected = documents_for_export(documents, selected_ids)
+    selected_bytes = sum(document.byte_size for document in selected)
+    if selected and selected_bytes > EXPORT_TOTAL_LIMIT_BYTES:
+        st.warning(export_too_large_message(selected_bytes))
     if st.button("Export to PDF", type="primary"):
         if not selected:
             st.error("Select at least one file.")
         else:
-            with st.spinner("Building PDF..."):
-                try:
-                    items = [
-                        ExportItem(
-                            document.original_filename,
-                            document.content_type,
-                            store.download(document.storage_path),
+            total_bytes = sum(document.byte_size for document in selected)
+            if total_bytes > EXPORT_TOTAL_LIMIT_BYTES:
+                st.error(export_too_large_message(total_bytes))
+            else:
+                with st.spinner("Building PDF..."):
+                    try:
+                        st.session_state["vin_export_pdf"] = export_selected_to_pdf(
+                            _export_items(store, selected)
                         )
-                        for document in selected
-                    ]
-                    st.session_state["vin_export_pdf"] = export_selected_to_pdf(items)
-                    st.session_state["vin_export_vin"] = vin
-                except PdfExportError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error(_storage_message(exc))
+                        st.session_state["vin_export_vin"] = vin
+                        st.session_state["vin_export_name"] = export_pdf_filename(vin, selected)
+                    except PdfExportError as exc:
+                        st.error(str(exc))
+                    except Exception as exc:
+                        st.error(_storage_message(exc))
     if st.session_state.get("vin_export_vin") == vin and st.session_state.get("vin_export_pdf"):
         st.download_button(
             "Download PDF",
             data=st.session_state["vin_export_pdf"],
-            file_name=f"{vin}-documents.pdf",
+            file_name=st.session_state.get("vin_export_name") or f"{vin}-documents.pdf",
             mime="application/pdf",
             key="vin_export_download",
         )
         st.caption("This file is the last export. Check a different set and click Export to PDF to rebuild it.")
+
+
+def _export_items(store: SupabaseVinDocumentStore, documents: list[VinDocument]):
+    """Download one file at a time so a large export does not hold every file at once."""
+    for document in documents:
+        yield ExportItem(
+            document.original_filename,
+            document.content_type,
+            store.download(document.storage_path),
+            document.document_type,
+        )
 
 
 def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
@@ -279,7 +345,14 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
             "Files",
             type=["pdf", "xlsx", "xlsm", "jpg", "jpeg", "heic", "heif"],
             accept_multiple_files=True,
-            help="PDF, Excel (.xlsx), JPEG, or HEIC. Up to 50 MB each.",
+            help="PDF, Excel (.xlsx), JPEG, or HEIC. Up to 200 MB each.",
+        )
+        document_type = st.selectbox(
+            "Document type",
+            options=DOCUMENT_TYPES,
+            index=None,
+            placeholder="Choose document type",
+            help="Required. Every file in this upload is saved as this type.",
         )
         repair_order_date = st.date_input(
             "Repair order date",
@@ -307,6 +380,11 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
     except VinDocumentError as exc:
         cleaned_ro = ""
         problems.append(str(exc))
+    try:
+        chosen_type = clean_document_type(document_type)
+    except VinDocumentError as exc:
+        chosen_type = ""
+        problems.append(str(exc))
     if problems:
         for message in problems:
             st.error(message)
@@ -321,10 +399,15 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
                 data=upload.getvalue(),
                 repair_order_date=repair_order_date,
                 repair_order_number=cleaned_ro,
+                document_type=chosen_type,
             )
             saved += 1
         except VinDocumentError as exc:
-            errors.append(f"{upload.name}: {exc}")
+            message = str(exc)
+            if message.startswith(upload.name):
+                errors.append(message)
+            else:
+                errors.append(f"{upload.name}: {message}")
         except Exception as exc:
             errors.append(f"{upload.name}: {_storage_message(exc)}")
     st.session_state["vin_upload_flash"] = {"saved": saved, "errors": errors}
@@ -361,7 +444,7 @@ def _preview(document: VinDocument, data: bytes) -> None:
     if content_type in {"image/jpeg", "image/jpg", "image/png"} or name.endswith(
         (".jpg", ".jpeg", ".png")
     ):
-        st.image(data)
+        st.image(image_for_preview(data))
         return
     if content_type in {"image/heic", "image/heif"} or name.endswith((".heic", ".heif")):
         try:
@@ -429,8 +512,18 @@ def _excel_preview(data: bytes) -> None:
 
 
 def _show_sql() -> None:
-    sql = vin_documents_sql()
     with st.expander("SQL to run in Supabase"):
+        st.markdown(
+            "**Document type and 200 MB bucket limit** (`supabase/vin_documents_document_type.sql`). "
+            "Run this before rebooting if it is not already applied."
+        )
+        type_sql = vin_document_type_sql()
+        if type_sql:
+            st.code(type_sql, language="sql")
+        else:
+            st.write("supabase/vin_documents_document_type.sql is missing from this install.")
+        st.markdown("**VIN document vault** (`supabase/vin_documents.sql`)")
+        sql = vin_documents_sql()
         if sql:
             st.code(sql, language="sql")
         else:
@@ -454,6 +547,11 @@ def _needs_setup(exc: BaseException) -> bool:
 
 def _storage_message(exc: BaseException) -> str:
     text = str(exc or "").strip()
+    if "document_type" in text:
+        return (
+            "VIN documents need the document type column. "
+            "Open the SQL Editor, run supabase/vin_documents_document_type.sql, then reboot the app."
+        )
     if _needs_setup(exc):
         return (
             "VIN documents are not set up in Supabase yet. "
@@ -464,9 +562,3 @@ def _storage_message(exc: BaseException) -> str:
     return f"Could not reach VIN document storage. {text}" if text else "Could not reach VIN document storage."
 
 
-def _size_label(size: int) -> str:
-    if size < 1024:
-        return f"{size} B"
-    if size < 1024 * 1024:
-        return f"{size / 1024:.0f} KB"
-    return f"{size / (1024 * 1024):.1f} MB"

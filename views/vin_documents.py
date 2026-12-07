@@ -1,4 +1,9 @@
-"""VIN file vault. Technicians land here. Admins and the parts manager can open it too."""
+"""VIN file vault.
+
+Technicians, advisors, and warranty admins land here. Admins and the parts
+manager can open it too. Search, Upload, and Library are separate tabs.
+Search is first, so it is the tab that opens.
+"""
 
 from __future__ import annotations
 
@@ -36,8 +41,11 @@ from lib.vin_documents import (
     documents_for_export,
     documents_matching_repair_order,
     export_pdf_filename,
+    UPLOAD_EXTENSIONS,
     filter_documents_by_type,
     format_byte_size,
+    group_documents_for_library,
+    normalize_vin,
     repair_order_matches,
     validate_upload_vin,
     vin_document_type_sql,
@@ -49,7 +57,7 @@ def render() -> None:
     st.markdown(
         page_hero(
             "VIN Documents",
-            "Save scan reports and other files in a folder named for the VIN.",
+            "Search for a VIN or repair order, upload files and pictures, or open the library.",
             tag="File vault",
             tag_style="live",
         ),
@@ -68,7 +76,34 @@ def render() -> None:
 
     store = SupabaseVinDocumentStore(client)
     _run_retention(store)
+    _show_flashes()
 
+    # Search is the first tab, so it is the one open after sign-in.
+    search_tab, upload_tab, library_tab = st.tabs(["Search", "Upload", "Library"])
+    with search_tab:
+        _render_search(store)
+    with upload_tab:
+        _render_upload_panel(store)
+    with library_tab:
+        _render_library(store)
+
+
+def _show_flashes() -> None:
+    """Upload and delete results sit above the tabs so either tab can leave one."""
+    flash = st.session_state.pop("vin_upload_flash", None)
+    if flash:
+        saved = int(flash.get("saved") or 0)
+        if saved:
+            vin = flash.get("vin") or ""
+            st.success(f"Added {saved} file(s) to {vin}." if vin else f"Added {saved} file(s).")
+        for message in flash.get("errors") or []:
+            st.error(message)
+    deleted_name = st.session_state.pop("vin_delete_flash", None)
+    if deleted_name:
+        st.success(f"Deleted {deleted_name}.")
+
+
+def _render_search(store: SupabaseVinDocumentStore) -> None:
     query = st.text_input(
         "VIN or repair order number",
         key="vin_search_text",
@@ -78,7 +113,7 @@ def render() -> None:
             "A repair order number matches the full number or part of it."
         ),
     )
-    if st.button("Open folder", type="primary"):
+    if st.button("Open folder", type="primary", key="vin_open_folder_btn"):
         _open_query(store, query)
 
     note = st.session_state.get("vin_search_note") or ""
@@ -123,7 +158,7 @@ def _run_retention(store: SupabaseVinDocumentStore) -> None:
 
 def _vault_caption(role: str) -> str:
     text = (
-        "PDF, Excel (.xlsx), JPEG, and HEIC, up to 200 MB each. "
+        "PDF, Excel (.xlsx), JPEG, PNG, and HEIC, up to 200 MB each. "
         "Anyone signed in can open any file. "
         "A file is removed automatically 24 months after its repair order date. "
     )
@@ -221,7 +256,7 @@ def _render_matches(matches: list) -> None:
 
 
 def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
-    if st.button("Back to search"):
+    if st.button("Back to search", key="vin_back_to_search"):
         st.session_state["vin_open_vin"] = ""
         st.session_state["vin_search_matches"] = []
         st.session_state["vin_ro_filter"] = ""
@@ -239,16 +274,6 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
         if _needs_setup(exc):
             _show_sql()
         return
-
-    flash = st.session_state.pop("vin_upload_flash", None)
-    if flash:
-        if flash.get("saved"):
-            st.success(f"Added {flash['saved']} file(s) to {vin}.")
-        for message in flash.get("errors") or []:
-            st.error(message)
-    deleted_name = st.session_state.pop("vin_delete_flash", None)
-    if deleted_name:
-        st.success(f"Deleted {deleted_name}.")
 
     st.subheader(vin)
     count = len(documents)
@@ -291,15 +316,6 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
                     )
             _render_export(store, vin, shown)
 
-    st.markdown(
-        section_title(
-            "Add files",
-            "Every file in this upload uses the same document type, repair order date, and repair order number. All three are required. Upload a different repair order separately.",
-        ),
-        unsafe_allow_html=True,
-    )
-    _render_upload(store, vin)
-
 
 def _render_repair_order_scope(documents: list[VinDocument]) -> list[VinDocument]:
     """Limit the folder to the repair order search, with a way back to every file."""
@@ -331,13 +347,13 @@ def _highlight_query() -> str:
     return str(st.session_state.get("vin_ro_filter") or "")
 
 
-def _close_preview() -> None:
+def _close_preview(preview_state: str = "vin_loaded") -> None:
     """Drop the one open preview. The next file to open replaces it."""
-    st.session_state.pop("vin_loaded", None)
+    st.session_state.pop(preview_state, None)
 
 
-def _preview_open(document_id: str) -> bool:
-    loaded = st.session_state.get("vin_loaded") or {}
+def _preview_open(document_id: str, preview_state: str = "vin_loaded") -> bool:
+    loaded = st.session_state.get(preview_state) or {}
     return loaded.get("id") == document_id and bool(loaded.get("data"))
 
 
@@ -346,11 +362,19 @@ def _render_file(
     document: VinDocument,
     *,
     highlight: bool = False,
+    key_prefix: str = "vin",
+    preview_state: str = "vin_loaded",
+    confirm_state: str = "vin_delete_confirm",
+    selectable: bool = True,
+    show_vin: bool = False,
 ) -> None:
     st.divider()
-    select_col, name_col, date_col, ro_col, action_col = st.columns([1.1, 3.2, 1.5, 1.4, 1.6])
-    with select_col:
-        st.checkbox("Include", key=f"vin_sel_{document.id}")
+    if selectable:
+        select_col, name_col, date_col, ro_col, action_col = st.columns([1.1, 3.2, 1.5, 1.4, 1.6])
+        with select_col:
+            st.checkbox("Include", key=f"{key_prefix}_sel_{document.id}")
+    else:
+        name_col, date_col, ro_col, action_col = st.columns([3.6, 1.5, 1.6, 1.6])
     with name_col:
         st.markdown(
             f"{html_text(document.original_filename)} "
@@ -359,6 +383,8 @@ def _render_file(
             unsafe_allow_html=True,
         )
         st.caption(f"{format_byte_size(document.byte_size)} · uploaded {document.uploaded_at:%m/%d/%Y}")
+        if show_vin:
+            st.caption(f"VIN {document.vin}")
         if highlight:
             st.caption("Matches this repair order search.")
     with date_col:
@@ -372,21 +398,21 @@ def _render_file(
         if too_large_for_page:
             st.caption("Use the link below")
         else:
-            open_now = _preview_open(document.id)
+            open_now = _preview_open(document.id, preview_state)
             if st.button(
                 "Hide preview" if open_now else "View / download",
-                key=f"vin_view_{document.id}",
+                key=f"{key_prefix}_view_{document.id}",
             ):
                 if open_now:
-                    _close_preview()
+                    _close_preview(preview_state)
                     st.rerun()
                 try:
                     payload = store.download(document.storage_path)
                 except Exception as exc:
                     st.error(_storage_message(exc))
                 else:
-                    # One slot. Opening this file closes whichever preview was open.
-                    st.session_state["vin_loaded"] = {
+                    # One slot per tab. Opening this file closes that tab's other preview.
+                    st.session_state[preview_state] = {
                         "id": document.id,
                         "data": payload,
                     }
@@ -398,27 +424,42 @@ def _render_file(
             "Use Open in new tab to download it. "
             "Files over 25 MB are not loaded into this page."
         )
-    elif _preview_open(document.id):
-        loaded = st.session_state.get("vin_loaded") or {}
-        _render_preview_panel(store, document, loaded["data"])
-    _render_delete(store, document)
+    elif _preview_open(document.id, preview_state):
+        loaded = st.session_state.get(preview_state) or {}
+        _render_preview_panel(
+            store,
+            document,
+            loaded["data"],
+            key_prefix=key_prefix,
+            preview_state=preview_state,
+        )
+    _render_delete(
+        store,
+        document,
+        key_prefix=key_prefix,
+        preview_state=preview_state,
+        confirm_state=confirm_state,
+    )
 
 
 def _render_preview_panel(
     store: SupabaseVinDocumentStore,
     document: VinDocument,
     data: bytes,
+    *,
+    key_prefix: str = "vin",
+    preview_state: str = "vin_loaded",
 ) -> None:
     """Save, signed link, and preview. Close sits at the top and the bottom."""
-    if st.button("Close preview", key=f"vin_close_top_{document.id}"):
-        _close_preview()
+    if st.button("Close preview", key=f"{key_prefix}_close_top_{document.id}"):
+        _close_preview(preview_state)
         st.rerun()
     st.download_button(
         "Save file",
         data=data,
         file_name=document.original_filename,
         mime=document.content_type or "application/octet-stream",
-        key=f"vin_save_{document.id}",
+        key=f"{key_prefix}_save_{document.id}",
     )
     _open_in_new_tab(store, document)
     if inline_preview_allowed(
@@ -426,26 +467,33 @@ def _render_preview_panel(
         document.original_filename,
         document.byte_size,
     ):
-        _preview(document, data)
+        _preview(document, data, key_prefix=key_prefix)
     else:
         st.caption(
             "This file is too large to preview here. "
             "Save file downloads the original. Open in new tab opens it from storage."
         )
-    if st.button("Close preview", key=f"vin_close_bottom_{document.id}"):
-        _close_preview()
+    if st.button("Close preview", key=f"{key_prefix}_close_bottom_{document.id}"):
+        _close_preview(preview_state)
         st.rerun()
 
 
-def _render_delete(store: SupabaseVinDocumentStore, document: VinDocument) -> None:
+def _render_delete(
+    store: SupabaseVinDocumentStore,
+    document: VinDocument,
+    *,
+    key_prefix: str = "vin",
+    preview_state: str = "vin_loaded",
+    confirm_state: str = "vin_delete_confirm",
+) -> None:
     """Admin only. The store checks the role again before it removes anything."""
     if current_role() != ROLE_ADMIN:
         return
-    if st.session_state.get("vin_delete_confirm") == document.id:
+    if st.session_state.get(confirm_state) == document.id:
         st.warning(f"Delete {document.original_filename}? This cannot be undone.")
         if st.button(
             f"Yes, permanently delete {document.original_filename}",
-            key=f"vin_del_yes_{document.id}",
+            key=f"{key_prefix}_del_yes_{document.id}",
         ):
             try:
                 store.delete(document, role=current_role())
@@ -455,17 +503,17 @@ def _render_delete(store: SupabaseVinDocumentStore, document: VinDocument) -> No
             except Exception as exc:
                 st.error(_storage_message(exc))
                 return
-            if _preview_open(document.id):
-                _close_preview()
-            st.session_state.pop("vin_delete_confirm", None)
+            if _preview_open(document.id, preview_state):
+                _close_preview(preview_state)
+            st.session_state.pop(confirm_state, None)
             st.session_state["vin_delete_flash"] = document.original_filename
             st.rerun()
-        if st.button("Cancel", key=f"vin_del_cancel_{document.id}"):
-            st.session_state.pop("vin_delete_confirm", None)
+        if st.button("Cancel", key=f"{key_prefix}_del_cancel_{document.id}"):
+            st.session_state.pop(confirm_state, None)
             st.rerun()
         return
-    if st.button("Delete", key=f"vin_del_{document.id}"):
-        st.session_state["vin_delete_confirm"] = document.id
+    if st.button("Delete", key=f"{key_prefix}_del_{document.id}"):
+        st.session_state[confirm_state] = document.id
         st.rerun()
 
 
@@ -479,7 +527,7 @@ def _render_export(store: SupabaseVinDocumentStore, vin: str, documents: list[Vi
     selected_bytes = sum(document.byte_size for document in selected)
     if selected and selected_bytes > EXPORT_TOTAL_LIMIT_BYTES:
         st.warning(export_too_large_message(selected_bytes))
-    if st.button("Export to PDF", type="primary"):
+    if st.button("Export to PDF", type="primary", key="vin_export_pdf_btn"):
         if not selected:
             st.error("Select at least one file.")
         else:
@@ -520,29 +568,50 @@ def _export_items(store: SupabaseVinDocumentStore, documents: list[VinDocument])
         )
 
 
-def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
-    with st.form(f"vin_upload_{vin}", clear_on_submit=True):
+def _render_upload_panel(store: SupabaseVinDocumentStore) -> None:
+    st.markdown(
+        section_title(
+            "Add files",
+            "Every file in this upload uses the same VIN, document type, repair order date, and repair order number. All four are required. Pictures can be JPEG, PNG, or HEIC. Add several at once, then upload a different repair order separately.",
+        ),
+        unsafe_allow_html=True,
+    )
+    _render_upload(store)
+
+
+def _render_upload(store: SupabaseVinDocumentStore) -> None:
+    with st.form("vin_upload_form", clear_on_submit=True):
+        vin = st.text_input(
+            "VIN",
+            key="vin_upload_vin",
+            placeholder="17-character VIN",
+            help="Required. Every file in this upload is saved under this VIN.",
+        )
         uploads = st.file_uploader(
-            "Files",
-            type=["pdf", "xlsx", "xlsm", "jpg", "jpeg", "heic", "heif"],
+            "Files or pictures",
+            key="vin_upload_files",
+            type=list(UPLOAD_EXTENSIONS),
             accept_multiple_files=True,
-            help="PDF, Excel (.xlsx), JPEG, or HEIC. Up to 200 MB each.",
+            help="PDF, Excel (.xlsx), JPEG, PNG, or HEIC. Up to 200 MB each.",
         )
         document_type = st.selectbox(
             "Document type",
             options=DOCUMENT_TYPES,
             index=None,
             placeholder="Choose document type",
-            help="Required. Every file in this upload is saved as this type.",
+            key="vin_upload_document_type",
+            help="Required. Every file in this upload is saved as this type. Choose Pictures for photos.",
         )
         repair_order_date = st.date_input(
             "Repair order date",
             value=None,
             format="MM/DD/YYYY",
+            key="vin_upload_ro_date",
             help="Required. The file is kept until 24 months after this date, not the upload date.",
         )
         repair_order_number = st.text_input(
             "Repair order number",
+            key="vin_upload_ro_number",
             help="Required. Files are not saved without it.",
         )
         submitted = st.form_submit_button("Add files", type="primary")
@@ -572,10 +641,11 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
         return
     saved = 0
     errors: list[str] = []
+    saved_vin = normalize_vin(vin)
     for upload in uploads:
         try:
             store.upload(
-                vin=vin,
+                vin=saved_vin,
                 filename=upload.name,
                 data=upload.getvalue(),
                 repair_order_date=repair_order_date,
@@ -591,8 +661,53 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
                 errors.append(f"{upload.name}: {message}")
         except Exception as exc:
             errors.append(f"{upload.name}: {_storage_message(exc)}")
-    st.session_state["vin_upload_flash"] = {"saved": saved, "errors": errors}
+    st.session_state["vin_upload_flash"] = {"saved": saved, "errors": errors, "vin": saved_vin}
     st.rerun()
+
+
+def _render_library(store: SupabaseVinDocumentStore) -> None:
+    st.markdown(
+        section_title(
+            "Library",
+            "Every file already in the vault, newest first. Filter by document type.",
+        ),
+        unsafe_allow_html=True,
+    )
+    try:
+        documents = store.list_all()
+    except Exception as exc:
+        st.error(_storage_message(exc))
+        if _needs_setup(exc):
+            _show_sql()
+        return
+    count = len(documents)
+    st.caption(f"{count} file(s) in the library." if count else "No files in the library yet.")
+    if not documents:
+        return
+    type_filter = st.selectbox(
+        "Filter by document type",
+        options=(ALL_DOCUMENT_TYPES, *DOCUMENT_TYPES),
+        key="vin_lib_type_filter",
+    )
+    groups = group_documents_for_library(documents, type_filter)
+    shown = sum(len(items) for _name, items in groups)
+    if type_filter != ALL_DOCUMENT_TYPES:
+        st.caption(f"{shown} of {count} file(s) are {type_filter}.")
+    if not groups:
+        st.info(f"No {type_filter} files in the library.")
+        return
+    for name, items in groups:
+        st.markdown(f"**{html_text(name)}**")
+        for document in items:
+            _render_file(
+                store,
+                document,
+                key_prefix="vin_lib",
+                preview_state="vin_lib_loaded",
+                confirm_state="vin_lib_delete_confirm",
+                selectable=False,
+                show_vin=True,
+            )
 
 
 def _open_in_new_tab(store: SupabaseVinDocumentStore, document: VinDocument) -> None:
@@ -615,12 +730,12 @@ def _open_in_new_tab(store: SupabaseVinDocumentStore, document: VinDocument) -> 
     st.caption(f"This link expires in {minutes} minutes.")
 
 
-def _preview(document: VinDocument, data: bytes) -> None:
+def _preview(document: VinDocument, data: bytes, *, key_prefix: str = "vin") -> None:
     """Show a preview beside the download button. PDFs are page images, never an iframe."""
     content_type = (document.content_type or "").lower()
     name = (document.original_filename or "").lower()
     if content_type == "application/pdf" or name.endswith(".pdf"):
-        _pdf_preview(document.id, data)
+        _pdf_preview(f"{key_prefix}_{document.id}", data)
         return
     if content_type in {"image/jpeg", "image/jpg", "image/png"} or name.endswith(
         (".jpg", ".jpeg", ".png")
@@ -644,8 +759,8 @@ def _preview(document: VinDocument, data: bytes) -> None:
         _excel_preview(data)
 
 
-def _pdf_preview(document_id: str, data: bytes) -> None:
-    key = f"vin_pdf_preview_{document_id}"
+def _pdf_preview(cache_id: str, data: bytes) -> None:
+    key = f"vin_pdf_preview_{cache_id}"
     cached = st.session_state.get(key)
     if not isinstance(cached, dict) or cached.get("size") != len(data):
         try:

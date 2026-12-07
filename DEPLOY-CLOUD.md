@@ -76,13 +76,20 @@ PARTS_MANAGER_PASSWORD = "choose-a-strong-parts-password"
 PARTS_MANAGER_LABEL = "Parts Manager"
 TECHNICIAN_PASSWORD = "choose-a-different-technician-password"
 TECHNICIAN_LABEL = "Technician"
+ADVISOR_PASSWORD = "choose-a-different-advisor-password"
+ADVISOR_LABEL = "Advisor"
+WARRANTY_ADMIN_PASSWORD = "choose-a-different-warranty-admin-password"
+WARRANTY_ADMIN_LABEL = "Warranty Admin"
 ```
 
 Use the **service_role** key from Supabase (not the anon key). After RLS is enabled, the anon key cannot read or write payroll tables.
 
 - `APP_PASSWORD` — full Fixed Ops Hub access (you), including VIN Documents. **Required** whenever the app is on a public URL with Supabase connected.
 - `PARTS_MANAGER_PASSWORD` — Parts, Reports, and VIN Documents (Parts Manager)
-- `TECHNICIAN_PASSWORD` — VIN Documents only. Give this password to technicians. It must be different from the other two passwords. If two passwords are the same, the higher role wins (admin, then parts manager, then technician).
+- `TECHNICIAN_PASSWORD` — VIN Documents only. Give this password to technicians.
+- `ADVISOR_PASSWORD` — VIN Documents only. Optional. Advisors land on Search, Upload, and Library.
+- `WARRANTY_ADMIN_PASSWORD` — VIN Documents only. Optional. Same pages as an advisor, and no delete button.
+- Give each role its own password. If two passwords are the same, the higher role wins: admin, then parts manager, then technician, then advisor, then warranty admin. Leaving `ADVISOR_PASSWORD` or `WARRANTY_ADMIN_PASSWORD` out does not break login.
 - `OPENAI_API_KEY` — required only for **Warranty Audit** (repair-order photos). Optional `OPENAI_MODEL` defaults to `gpt-4o` and must be vision-capable. Leave the key blank if you do not use that page.
 
 On an existing Supabase project, also run `supabase/warranty_audit_tables.sql` once so the manual and audit history can sync. Run `supabase/vin_documents.sql` once so VIN folders can store files, then run `supabase/vin_documents_document_type.sql` before rebooting so each file has a document type and the bucket accepts files up to 200 MB. New projects that run the full `supabase/schema.sql` already include those scripts. The VIN script does not delete data and does not schedule a cleanup job. The project-wide Storage upload limit must be at least 200 MB (already set on this Pro project). A Free plan project is capped at 50 MB.
@@ -97,7 +104,7 @@ Wait 2–5 minutes. Streamlit gives you a public URL.
 
 In **Google Chrome** on Mac and Windows, bookmark your Streamlit URL.
 
-Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER_PASSWORD`, or give technicians `TECHNICIAN_PASSWORD` (VIN Documents only).
+Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER_PASSWORD`, or give technicians, advisors, and the warranty admin their VIN Documents password. Those three land on VIN Documents.
 
 ---
 
@@ -107,7 +114,7 @@ Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER
 |-------|--------|
 | **No Windows install** | Cloud runs on Streamlit servers — your PC only needs Chrome |
 | **Saved reports** | Payroll and warranty saves go to Supabase when configured |
-| **Passwords** | `APP_PASSWORD` = full app; `PARTS_MANAGER_PASSWORD` = Parts, Reports, and VIN Documents; `TECHNICIAN_PASSWORD` = VIN Documents only |
+| **Passwords** | `APP_PASSWORD` = full app; `PARTS_MANAGER_PASSWORD` = Parts, Reports, and VIN Documents; `TECHNICIAN_PASSWORD`, `ADVISOR_PASSWORD`, and `WARRANTY_ADMIN_PASSWORD` = VIN Documents only |
 | **Updates** | Push changes to GitHub → Streamlit redeploys automatically |
 | **AI** | This app does not use AI — it is spreadsheet math and reporting only |
 

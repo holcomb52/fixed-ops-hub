@@ -10,6 +10,8 @@ import streamlit as st
 ROLE_ADMIN = "admin"
 ROLE_PARTS_MANAGER = "parts_manager"
 ROLE_TECHNICIAN = "technician"
+ROLE_ADVISOR = "advisor"
+ROLE_WARRANTY_ADMIN = "warranty_admin"
 
 # Full navigation order for the admin password.
 ALL_PAGES = [
@@ -32,8 +34,13 @@ ALL_PAGES = [
 # Parts manager keeps Parts and Reports, and can also open the VIN file vault.
 PARTS_MANAGER_PAGES = ["Parts", "Reports", "VIN Documents"]
 
-# Technicians only get the VIN file vault. Payroll and warranty stay off this list.
-TECHNICIAN_PAGES = ["VIN Documents"]
+# Technicians, advisors, and warranty admins only get the VIN file vault.
+# Payroll and warranty stay off this list. One list, so the three roles cannot drift.
+VIN_ONLY_PAGES = ["VIN Documents"]
+TECHNICIAN_PAGES = VIN_ONLY_PAGES
+ADVISOR_PAGES = VIN_ONLY_PAGES
+WARRANTY_ADMIN_PAGES = VIN_ONLY_PAGES
+_VIN_ONLY_ROLES = {ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_WARRANTY_ADMIN}
 
 
 def _secret(key: str, default: str = "") -> str:
@@ -66,8 +73,35 @@ def _technician_label() -> str:
     return _secret("TECHNICIAN_LABEL", "Technician") or "Technician"
 
 
+def _advisor_password() -> str:
+    return _secret("ADVISOR_PASSWORD")
+
+
+def _advisor_label() -> str:
+    return _secret("ADVISOR_LABEL", "Advisor") or "Advisor"
+
+
+def _warranty_admin_password() -> str:
+    return _secret("WARRANTY_ADMIN_PASSWORD")
+
+
+def _warranty_admin_label() -> str:
+    return _secret("WARRANTY_ADMIN_LABEL", "Warranty Admin") or "Warranty Admin"
+
+
 def auth_enabled() -> bool:
-    return bool(_admin_password() or _parts_manager_password() or _technician_password())
+    """True when any role password is set.
+
+    Advisor and warranty admin passwords are optional. A missing secret is
+    an empty string, and an empty string does not turn the gate off or on.
+    """
+    return bool(
+        _admin_password()
+        or _parts_manager_password()
+        or _technician_password()
+        or _advisor_password()
+        or _warranty_admin_password()
+    )
 
 
 def needs_password_warning(*, database_configured: bool, auth_on: Optional[bool] = None) -> bool:
@@ -87,6 +121,10 @@ def current_user_label() -> str:
         return str(st.session_state.get("fixed_ops_user_label") or _parts_manager_label())
     if role == ROLE_TECHNICIAN:
         return str(st.session_state.get("fixed_ops_user_label") or _technician_label())
+    if role == ROLE_ADVISOR:
+        return str(st.session_state.get("fixed_ops_user_label") or _advisor_label())
+    if role == ROLE_WARRANTY_ADMIN:
+        return str(st.session_state.get("fixed_ops_user_label") or _warranty_admin_label())
     return str(st.session_state.get("fixed_ops_user_label") or "Admin")
 
 
@@ -98,12 +136,18 @@ def is_technician() -> bool:
     return current_role() == ROLE_TECHNICIAN
 
 
+def is_vin_only_role(role: Optional[str] = None) -> bool:
+    """Technician, advisor, and warranty admin open VIN Documents and nothing else."""
+    role = role or current_role()
+    return role in _VIN_ONLY_ROLES
+
+
 def allowed_pages(role: Optional[str] = None) -> List[str]:
     role = role or current_role()
     if role == ROLE_PARTS_MANAGER:
         return list(PARTS_MANAGER_PAGES)
-    if role == ROLE_TECHNICIAN:
-        return list(TECHNICIAN_PAGES)
+    if role in _VIN_ONLY_ROLES:
+        return list(VIN_ONLY_PAGES)
     return list(ALL_PAGES)
 
 
@@ -120,11 +164,17 @@ def resolve_login(
     parts_manager_label: str = "Parts Manager",
     technician_password: str = "",
     technician_label: str = "Technician",
+    advisor_password: str = "",
+    advisor_label: str = "Advisor",
+    warranty_admin_password: str = "",
+    warranty_admin_label: str = "Warranty Admin",
 ) -> Optional[Tuple[str, str]]:
     """Return (role, display_label) when the password matches.
 
     When two roles share a password, the earlier role wins: admin, then
-    parts manager, then technician. Give each role its own password.
+    parts manager, then technician, then advisor, then warranty admin.
+    Give each role its own password. A blank password never matches, so a
+    missing secret cannot sign anyone in and cannot break the other roles.
     """
     entered = (entered or "").strip()
     if not entered:
@@ -135,6 +185,10 @@ def resolve_login(
         return ROLE_PARTS_MANAGER, parts_manager_label or "Parts Manager"
     if technician_password and entered == technician_password:
         return ROLE_TECHNICIAN, technician_label or "Technician"
+    if advisor_password and entered == advisor_password:
+        return ROLE_ADVISOR, advisor_label or "Advisor"
+    if warranty_admin_password and entered == warranty_admin_password:
+        return ROLE_WARRANTY_ADMIN, warranty_admin_label or "Warranty Admin"
     return None
 
 
@@ -146,6 +200,10 @@ def _match_password(entered: str) -> Optional[Tuple[str, str]]:
         parts_manager_label=_parts_manager_label(),
         technician_password=_technician_password(),
         technician_label=_technician_label(),
+        advisor_password=_advisor_password(),
+        advisor_label=_advisor_label(),
+        warranty_admin_password=_warranty_admin_password(),
+        warranty_admin_label=_warranty_admin_label(),
     )
 
 

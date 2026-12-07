@@ -24,6 +24,8 @@ from typing import Iterable, Sequence
 
 from openpyxl import load_workbook
 
+from lib.app_auth import ROLE_ADMIN
+
 RETENTION_MONTHS = 24
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 INLINE_DOWNLOAD_BYTES = 25 * 1024 * 1024
@@ -88,6 +90,28 @@ class VinSearchResult:
     normalized_query: str
     matches: list[str]
     open_vin: str | None
+    start_empty_folder: bool
+
+
+@dataclass(frozen=True)
+class FolderHit:
+    """One VIN on the search pick list, with the repair order numbers to show."""
+
+    vin: str
+    repair_order_numbers: tuple[str, ...]
+    matched_by_repair_order: bool
+
+
+@dataclass(frozen=True)
+class FolderSearchResult:
+    """VIN search and repair order search, already combined."""
+
+    repair_order_query: str
+    normalized_vin_query: str
+    vin_query_valid: bool
+    hits: tuple[FolderHit, ...]
+    open_vin: str | None
+    repair_order_filter: str | None
     start_empty_folder: bool
 
 
@@ -205,6 +229,158 @@ def resolve_vin_search(query: str, known_vins: Iterable[str]) -> VinSearchResult
         matches=[],
         open_vin=normalized,
         start_empty_folder=True,
+    )
+
+
+def normalize_repair_order_query(value: str | None) -> str:
+    """Collapse whitespace. The typed case is kept so the page can quote it."""
+    return " ".join((value or "").split())
+
+
+def repair_order_matches(number: str | None, query: str | None) -> bool:
+    """True when the stored repair order number equals or contains the query.
+
+    Case and repeated spaces are ignored. A blank query matches nothing, so an
+    empty search cannot return every file. An exact number is a contains match.
+    """
+    needle = normalize_repair_order_query(query).casefold()
+    if not needle or number is None:
+        return False
+    haystack = " ".join(str(number).split()).casefold()
+    return bool(haystack) and needle in haystack
+
+
+def documents_matching_repair_order(
+    documents: Sequence[VinDocument],
+    query: str | None,
+) -> list[VinDocument]:
+    """Keep folder order and the files whose repair order number matches."""
+    return [
+        document
+        for document in documents
+        if repair_order_matches(document.repair_order_number, query)
+    ]
+
+
+def assert_can_delete_vin_document(role: str) -> None:
+    """Refuse every role except the admin password login.
+
+    Parts manager and technician must fail here even if a button called delete.
+    """
+    if role != ROLE_ADMIN:
+        raise VinDocumentError("Only an admin can delete a file.")
+
+
+def resolve_folder_search(
+    query: str,
+    known_vins: Iterable[str],
+    repair_order_pairs: Sequence[tuple[str, str | None]],
+) -> FolderSearchResult:
+    """Combine a VIN search with a repair order number search.
+
+    ``repair_order_pairs`` is every ``(vin, repair_order_number)`` the store
+    has. One matching VIN opens that folder. More than one stays on a pick
+    list that names the repair order numbers. ``repair_order_filter`` is set
+    only when the folder was opened because of a repair order number, not
+    because the VIN search already pointed at that one folder. A valid VIN
+    that matches nothing still opens an empty folder so the first upload has
+    somewhere to go.
+    """
+    if not (query or "").strip():
+        raise VinDocumentError("Enter a VIN or repair order number.")
+
+    ro_query = normalize_repair_order_query(query)
+    all_numbers: dict[str, list[str]] = {}
+    for vin, number in repair_order_pairs:
+        key = normalize_vin(vin)
+        label = " ".join(str(number or "").split())
+        if not key or not label:
+            continue
+        bucket = all_numbers.setdefault(key, [])
+        if label not in bucket:
+            bucket.append(label)
+    for labels in all_numbers.values():
+        labels.sort(key=str.casefold)
+
+    matched_numbers = {
+        vin: [label for label in labels if repair_order_matches(label, ro_query)]
+        for vin, labels in all_numbers.items()
+    }
+    matched_numbers = {vin: labels for vin, labels in matched_numbers.items() if labels}
+
+    normalized_vin = normalize_vin(query)
+    vin_query_valid = validate_vin(normalized_vin) is None
+    vin_result = resolve_vin_search(query, known_vins) if vin_query_valid else None
+
+    vin_matches: list[str] = []
+    opened_by_vin = False
+    if vin_result is not None and not vin_result.start_empty_folder:
+        if vin_result.open_vin:
+            # Exact VIN, or a partial that matches one folder: open that VIN.
+            opened_by_vin = True
+            vin_matches = [vin_result.open_vin]
+        else:
+            vin_matches = list(vin_result.matches)
+
+    ordered: list[str] = []
+    for vin in vin_matches:
+        if vin and vin not in ordered:
+            ordered.append(vin)
+    for vin in sorted(matched_numbers):
+        if vin not in ordered:
+            ordered.append(vin)
+
+    def hit_for(vin: str) -> FolderHit:
+        if vin in matched_numbers:
+            numbers = matched_numbers[vin]
+            by_ro = True
+        else:
+            numbers = all_numbers.get(vin, [])
+            by_ro = False
+        return FolderHit(
+            vin=vin,
+            repair_order_numbers=tuple(numbers),
+            matched_by_repair_order=by_ro,
+        )
+
+    if len(ordered) > 1:
+        return FolderSearchResult(
+            repair_order_query=ro_query,
+            normalized_vin_query=normalized_vin,
+            vin_query_valid=vin_query_valid,
+            hits=tuple(hit_for(vin) for vin in ordered),
+            open_vin=None,
+            repair_order_filter=None,
+            start_empty_folder=False,
+        )
+
+    if len(ordered) == 1:
+        vin = ordered[0]
+        use_filter = vin in matched_numbers and not opened_by_vin
+        return FolderSearchResult(
+            repair_order_query=ro_query,
+            normalized_vin_query=normalized_vin,
+            vin_query_valid=vin_query_valid,
+            hits=(hit_for(vin),),
+            open_vin=vin,
+            repair_order_filter=ro_query if use_filter else None,
+            start_empty_folder=False,
+        )
+
+    if vin_result is not None and vin_result.start_empty_folder:
+        return FolderSearchResult(
+            repair_order_query=ro_query,
+            normalized_vin_query=normalized_vin,
+            vin_query_valid=True,
+            hits=(),
+            open_vin=vin_result.open_vin,
+            repair_order_filter=None,
+            start_empty_folder=True,
+        )
+
+    raise VinDocumentError(
+        "No repair order number matches that search. "
+        "To search by VIN, use letters and numbers only, up to 32 characters."
     )
 
 
@@ -434,6 +610,25 @@ class MemoryVinDocumentStore:
             (document for document in self._documents if document.vin == key),
             key=document_sort_key,
         )
+
+    def list_vin_repair_orders(self) -> list[tuple[str, str | None]]:
+        """Every stored ``(vin, repair_order_number)`` pair, including a blank number."""
+        return [(document.vin, document.repair_order_number) for document in self._documents]
+
+    def search_folders(self, query: str) -> FolderSearchResult:
+        """Find folders by VIN or by repair order number."""
+        pairs = self.list_vin_repair_orders()
+        vins = sorted({vin for vin, _number in pairs if vin})
+        return resolve_folder_search(query, vins, pairs)
+
+    def delete(self, document: VinDocument, *, role: str) -> None:
+        """Remove one file. The role is checked before any byte is dropped."""
+        assert_can_delete_vin_document(role)
+        match = next((item for item in self._documents if item.id == document.id), None)
+        if match is None:
+            raise VinDocumentError("That file is no longer stored.")
+        self._blobs.pop(match.storage_path, None)
+        self._documents = [item for item in self._documents if item.id != document.id]
 
     def download(self, storage_path: str) -> bytes:
         try:

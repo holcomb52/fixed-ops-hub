@@ -32,6 +32,7 @@ from lib.vin_document_store import (
     UPLOAD_TIMEOUT_SECONDS,
     SupabaseVinDocumentStore,
 )
+from lib.app_auth import ROLE_ADMIN, ROLE_PARTS_MANAGER, ROLE_TECHNICIAN
 from lib.vin_documents import (
     DOCUMENT_TYPES,
     MAX_UPLOAD_BYTES,
@@ -41,11 +42,14 @@ from lib.vin_documents import (
     add_months,
     document_to_row,
     documents_for_export,
+    documents_matching_repair_order,
     export_pdf_filename,
     file_too_large_message,
     filter_documents_by_type,
     is_eligible_for_removal,
     prepare_new_document,
+    repair_order_matches,
+    resolve_folder_search,
     resolve_vin_search,
     row_to_document,
 )
@@ -812,7 +816,19 @@ class SqlSetupTests(unittest.TestCase):
             if "cron.schedule" in line:
                 self.assertTrue(line.strip().startswith("--"), line)
         view = (ROOT / "views" / "vin_documents.py").read_text()
-        self.assertNotIn("Delete", view)
+        self.assertIn("There is no delete button.", view)
+        self.assertIn("Only an admin can delete a file, and that delete is permanent.", view)
+        self.assertIn("Yes, permanently delete {document.original_filename}", view)
+        self.assertIn("role=current_role()", view)
+        self.assertNotIn('role="admin"', view)
+        self.assertNotIn("role=ROLE_ADMIN", view)
+        self.assertIn("Hide preview", view)
+        self.assertIn("Close preview", view)
+        self.assertIn("VIN or repair order number", view)
+        self.assertIn("Full or partial VIN, or RO number", view)
+        self.assertIn("Enter a VIN or repair order number to open its folder.", view)
+        self.assertIn("Show all files for this VIN", view)
+        self.assertIn("search_folders", view)
         self.assertIn("Export to PDF", view)
         self.assertIn("documents_for_export", view)
         self.assertNotIn("(optional)", view)
@@ -845,6 +861,425 @@ class SqlSetupTests(unittest.TestCase):
         self.assertIn("maxUploadSize = 200", config)
         self.assertIn('primaryColor = "#00d4ff"', config)
         self.assertIn("gatherUsageStats = false", config)
+        index_sql = (ROOT / "supabase" / "vin_documents_repair_order_index.sql").read_text()
+        self.assertIn("vin_documents_repair_order_number_idx", index_sql)
+        self.assertIn("repair_order_number", index_sql)
+        self.assertNotIn("vin_documents_repair_order_number_idx", standalone)
+        self.assertNotIn(index_sql.strip(), schema)
+
+
+class _UiStore(MemoryVinDocumentStore):
+    """Memory vault plus the signed link the folder page asks for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.downloads = 0
+
+    def download(self, storage_path: str) -> bytes:
+        self.downloads += 1
+        return super().download(storage_path)
+
+    def signed_download_url(self, storage_path: str, expires_in: int = 300) -> str:
+        return "https://example.test/object?token=abc"
+
+
+def _ui_text(at) -> str:
+    parts: list[str] = []
+    for group_name in ("markdown", "caption", "info", "success", "warning", "error", "text"):
+        for element in getattr(at, group_name):
+            parts.append(str(getattr(element, "value", "") or ""))
+    for element in at.button:
+        parts.append(element.label or "")
+    return "\n".join(parts)
+
+
+def _run_vin_ui(timeout: int = 90):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(ROOT / "tests" / "vin_ui_harness.py"), default_timeout=timeout)
+    app.run(timeout=timeout)
+    if len(app.exception):
+        detail = getattr(app.exception[0], "value", None) or app.exception[0]
+        raise AssertionError(detail)
+    return app
+
+
+class FolderSearchTests(unittest.TestCase):
+    def _store(self) -> MemoryVinDocumentStore:
+        store = MemoryVinDocumentStore()
+        uploads = [
+            (VIN_A, "a.pdf", "580317", "Scan Report", date(2026, 3, 2)),
+            (VIN_A, "b.jpg", "580999", "Pictures", date(2026, 3, 3)),
+            (VIN_A, "c.pdf", "999001", "Misc Documents", date(2026, 3, 4)),
+            (VIN_A, "d.pdf", "RO-9", "Misc Documents", date(2026, 3, 5)),
+            (VIN_A, "e.pdf", "SHARED-9", "Misc Documents", date(2026, 3, 6)),
+            (VIN_B, "f.pdf", "580318", "Scan Report", date(2026, 3, 7)),
+            (VIN_B, "g.pdf", "SHARED-9", "Misc Documents", date(2026, 3, 8)),
+        ]
+        for vin, name, ro, kind, day in uploads:
+            data = _jpeg() if name.endswith(".jpg") else _pdf(name)
+            store.upload(
+                vin=vin,
+                filename=name,
+                data=data,
+                repair_order_date=day,
+                repair_order_number=ro,
+                document_type=kind,
+            )
+        return store
+
+    def test_exact_and_partial_repair_order_matches(self):
+        self.assertTrue(repair_order_matches("580317", "580317"))
+        self.assertTrue(repair_order_matches("580317", "  580317  "))
+        self.assertTrue(repair_order_matches("580317", "580"))
+        self.assertTrue(repair_order_matches("RO-9", "ro-9"))
+        self.assertTrue(repair_order_matches("RO 9", "ro  9"))
+        self.assertFalse(repair_order_matches("RO-9", "RO9"))
+        self.assertFalse(repair_order_matches("580317", "999001"))
+        self.assertFalse(repair_order_matches(None, "580317"))
+        self.assertFalse(repair_order_matches("580317", "   "))
+        self.assertFalse(repair_order_matches("580317", None))
+
+    def test_store_search_opens_one_vin_and_lists_many(self):
+        store = self._store()
+        exact = store.search_folders("580317")
+        self.assertEqual(exact.open_vin, VIN_A)
+        self.assertEqual(exact.repair_order_filter, "580317")
+        self.assertFalse(exact.start_empty_folder)
+        matched = documents_matching_repair_order(store.list_for_vin(VIN_A), exact.repair_order_filter)
+        self.assertEqual([item.repair_order_number for item in matched], ["580317"])
+
+        partial_one = store.search_folders("580999")
+        self.assertEqual(partial_one.open_vin, VIN_A)
+        self.assertEqual(partial_one.repair_order_filter, "580999")
+
+        hyphen = store.search_folders("  ro-9 ")
+        self.assertEqual(hyphen.open_vin, VIN_A)
+        self.assertEqual(hyphen.repair_order_filter, "ro-9")
+        self.assertTrue(hyphen.hits[0].matched_by_repair_order)
+
+        both = store.search_folders("580")
+        self.assertIsNone(both.open_vin)
+        self.assertIsNone(both.repair_order_filter)
+        self.assertEqual([hit.vin for hit in both.hits], [VIN_A, VIN_B])
+        by_vin = {hit.vin: hit for hit in both.hits}
+        self.assertEqual(by_vin[VIN_A].repair_order_numbers, ("580317", "580999"))
+        self.assertEqual(by_vin[VIN_B].repair_order_numbers, ("580318",))
+        self.assertTrue(all(hit.matched_by_repair_order for hit in both.hits))
+
+        shared = store.search_folders("shared-9")
+        self.assertIsNone(shared.open_vin)
+        self.assertEqual([hit.vin for hit in shared.hits], [VIN_A, VIN_B])
+        self.assertTrue(all(hit.repair_order_numbers == ("SHARED-9",) for hit in shared.hits))
+
+        same_vin = documents_matching_repair_order(store.list_for_vin(VIN_A), "580")
+        self.assertEqual([item.repair_order_number for item in same_vin], ["580317", "580999"])
+
+    def test_vin_search_still_opens_without_hiding_other_files(self):
+        store = self._store()
+        exact = store.search_folders(VIN_A.lower())
+        self.assertEqual(exact.open_vin, VIN_A)
+        self.assertIsNone(exact.repair_order_filter)
+        self.assertFalse(exact.start_empty_folder)
+
+        partial = store.search_folders("lc123")
+        self.assertEqual(partial.open_vin, VIN_A)
+        self.assertIsNone(partial.repair_order_filter)
+
+        many = store.search_folders("123456")
+        self.assertIsNone(many.open_vin)
+        self.assertEqual([hit.vin for hit in many.hits], [VIN_A, VIN_B])
+        self.assertFalse(any(hit.matched_by_repair_order for hit in many.hits))
+        self.assertIn("580317", many.hits[0].repair_order_numbers)
+        self.assertIn("SHARED-9", many.hits[0].repair_order_numbers)
+        self.assertIn("580318", many.hits[1].repair_order_numbers)
+
+        fresh = store.search_folders("JH4KA8270MC000000")
+        self.assertEqual(fresh.open_vin, "JH4KA8270MC000000")
+        self.assertTrue(fresh.start_empty_folder)
+        self.assertIsNone(fresh.repair_order_filter)
+
+        # "RO9" is a legal VIN search and is not the stored number "RO-9".
+        untouched = store.search_folders("RO9")
+        self.assertEqual(untouched.open_vin, "RO9")
+        self.assertTrue(untouched.start_empty_folder)
+        self.assertIsNone(untouched.repair_order_filter)
+
+        with self.assertRaises(VinDocumentError) as blank:
+            store.search_folders("   ")
+        self.assertEqual(str(blank.exception), "Enter a VIN or repair order number.")
+        with self.assertRaises(VinDocumentError) as bad:
+            store.search_folders("1C4-RJ")
+        self.assertIn("No repair order number matches", str(bad.exception))
+
+    def test_unique_vin_match_is_not_filtered_when_an_ro_also_contains_it(self):
+        result = resolve_folder_search(
+            "LC123",
+            [VIN_A],
+            [(VIN_A, "LC123EXTRA"), (VIN_A, "580317")],
+        )
+        self.assertEqual(result.open_vin, VIN_A)
+        self.assertIsNone(result.repair_order_filter)
+
+    def test_ro_on_a_second_vin_is_listed_with_an_exact_vin(self):
+        result = resolve_folder_search(
+            VIN_A,
+            [VIN_A, VIN_B],
+            [(VIN_A, "580317"), (VIN_B, VIN_A)],
+        )
+        self.assertIsNone(result.open_vin)
+        self.assertEqual([hit.vin for hit in result.hits], [VIN_A, VIN_B])
+        self.assertFalse(result.hits[0].matched_by_repair_order)
+        self.assertTrue(result.hits[1].matched_by_repair_order)
+        self.assertEqual(result.hits[1].repair_order_numbers, (VIN_A,))
+
+    def test_supabase_search_reads_vin_and_repair_order_number(self):
+        store = self._store()
+        rows = [
+            {"vin": vin, "repair_order_number": number}
+            for vin, number in store.list_vin_repair_orders()
+        ]
+        rows.append({"vin": "3FAHP0HA6AR123999", "repair_order_number": None})
+        client = _IndexClient(rows)
+        remote = SupabaseVinDocumentStore(client)
+        local = store.search_folders("SHARED-9")
+        found = remote.search_folders("SHARED-9")
+        self.assertEqual(client.table_name, "vin_documents")
+        self.assertEqual(client.columns, "vin,repair_order_number")
+        self.assertEqual([hit.vin for hit in found.hits], [hit.vin for hit in local.hits])
+        self.assertIsNone(found.open_vin)
+        blank = remote.search_folders("3FAHP0HA6AR123999")
+        self.assertEqual(blank.open_vin, "3FAHP0HA6AR123999")
+        self.assertIsNone(blank.repair_order_filter)
+
+
+class VinDeleteTests(unittest.TestCase):
+    def test_only_admin_can_delete_and_both_copies_are_removed(self):
+        store = MemoryVinDocumentStore()
+        kept = store.upload(
+            vin=VIN_A,
+            filename="kept.pdf",
+            data=_pdf("KEPT"),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="580317",
+            document_type="Scan Report",
+        )
+        victim_bytes = _pdf("GONE")
+        victim = store.upload(
+            vin=VIN_A,
+            filename="gone.pdf",
+            data=victim_bytes,
+            repair_order_date=date(2026, 3, 3),
+            repair_order_number="580318",
+            document_type="Pictures",
+        )
+        other = store.upload(
+            vin=VIN_B,
+            filename="other.pdf",
+            data=_pdf("OTHER"),
+            repair_order_date=date(2026, 3, 4),
+            repair_order_number="580319",
+            document_type="Scan Report",
+        )
+        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN, "", "Admin", None):
+            with self.subTest(role=role):
+                with self.assertRaises(VinDocumentError) as caught:
+                    store.delete(victim, role=role)
+                self.assertEqual(str(caught.exception), "Only an admin can delete a file.")
+        self.assertEqual(store.download(victim.storage_path), victim_bytes)
+        self.assertEqual(
+            {item.id for item in store.list_for_vin(VIN_A)},
+            {kept.id, victim.id},
+        )
+        store.delete(victim, role=ROLE_ADMIN)
+        self.assertEqual([item.id for item in store.list_for_vin(VIN_A)], [kept.id])
+        self.assertEqual([item.id for item in store.list_for_vin(VIN_B)], [other.id])
+        with self.assertRaises(VinDocumentError):
+            store.download(victim.storage_path)
+        with self.assertRaises(VinDocumentError) as missing:
+            store.delete(victim, role=ROLE_ADMIN)
+        self.assertEqual(str(missing.exception), "That file is no longer stored.")
+
+    def test_supabase_delete_removes_storage_then_the_row_and_refuses_other_roles(self):
+        document = prepare_new_document(
+            vin=VIN_A,
+            filename="gone.pdf",
+            data=_pdf("GONE"),
+            repair_order_date=date(2026, 4, 2),
+            repair_order_number="580317",
+            document_type="Scan Report",
+        )
+        client = _DeleteClient()
+        store = SupabaseVinDocumentStore(client)
+        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN):
+            with self.subTest(role=role):
+                with self.assertRaises(VinDocumentError) as caught:
+                    store.delete(document, role=role)
+                self.assertEqual(str(caught.exception), "Only an admin can delete a file.")
+        self.assertEqual(client.events, [])
+        self.assertEqual(client.removed, [])
+        self.assertEqual(client.deleted_ids, [])
+
+        store.delete(document, role=ROLE_ADMIN)
+        self.assertEqual(client.events, ["remove", "delete"])
+        self.assertEqual(client.bucket, "vin-documents")
+        self.assertEqual(client.table_name, "vin_documents")
+        self.assertEqual(client.removed, [document.storage_path])
+        self.assertEqual(client.deleted_ids, [document.id])
+        self.assertEqual(client.eq_column, "id")
+
+        failing = _DeleteClient(fail_remove=True)
+        with self.assertRaises(RuntimeError):
+            SupabaseVinDocumentStore(failing).delete(document, role=ROLE_ADMIN)
+        self.assertEqual(failing.events, [])
+        self.assertEqual(failing.deleted_ids, [])
+
+
+class VinFolderUiTests(unittest.TestCase):
+    def setUp(self):
+        import views.vin_documents as view
+
+        from tests.vin_ui_state import HARNESS
+
+        self.view = view
+        self._get_supabase = view.get_supabase
+        self._store_cls = view.SupabaseVinDocumentStore
+        self.harness = HARNESS
+        self.store = _UiStore()
+        self.alpha = self.store.upload(
+            vin=VIN_A,
+            filename="alpha-scan.pdf",
+            data=_pdf("ALPHA"),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="580317",
+            document_type="Scan Report",
+        )
+        self.beta = self.store.upload(
+            vin=VIN_A,
+            filename="beta-photo.jpg",
+            data=_jpeg(),
+            repair_order_date=date(2026, 3, 3),
+            repair_order_number="999001",
+            document_type="Pictures",
+        )
+        HARNESS.store = self.store
+        HARNESS.role = ROLE_ADMIN
+        HARNESS.vin = VIN_A
+        HARNESS.open_folder = True
+        HARNESS.ro_filter = ""
+
+    def tearDown(self):
+        self.view.get_supabase = self._get_supabase
+        self.view.SupabaseVinDocumentStore = self._store_cls
+        self.harness.store = None
+        self.harness.open_folder = False
+        self.harness.ro_filter = ""
+
+    def test_search_box_accepts_a_vin_or_repair_order_number(self):
+        self.harness.open_folder = False
+        app = _run_vin_ui()
+        box = app.text_input(key="vin_search_text")
+        self.assertEqual(box.label, "VIN or repair order number")
+        self.assertEqual(box.placeholder, "Full or partial VIN, or RO number")
+        self.assertIn("Enter a VIN or repair order number to open its folder.", _ui_text(app))
+        self.assertIn("Open folder", [button.label for button in app.button])
+
+    def test_preview_toggles_and_only_one_file_is_open(self):
+        self.harness.role = ROLE_TECHNICIAN
+        app = _run_vin_ui()
+        labels = [button.label for button in app.button]
+        self.assertNotIn("Delete", labels)
+        self.assertNotIn("Hide preview", labels)
+        self.assertEqual(labels.count("View / download"), 2)
+        self.assertIn("There is no delete button.", _ui_text(app))
+        self.assertNotIn("Only an admin can delete", _ui_text(app))
+        self.assertEqual(len(app.checkbox), 2)
+
+        app.checkbox(key=f"vin_sel_{self.alpha.id}").check().run(timeout=90)
+        self.assertTrue(app.checkbox(key=f"vin_sel_{self.alpha.id}").value)
+
+        self.assertEqual(self.store.downloads, 0)
+        app.button(key=f"vin_view_{self.alpha.id}").click().run(timeout=90)
+        self.assertEqual(self.store.downloads, 1)
+        self.assertEqual(app.button(key=f"vin_view_{self.alpha.id}").label, "Hide preview")
+        self.assertEqual(app.button(key=f"vin_view_{self.beta.id}").label, "View / download")
+        self.assertEqual([button.label for button in app.button].count("Close preview"), 2)
+        app.button(key=f"vin_close_top_{self.alpha.id}")
+        app.button(key=f"vin_close_bottom_{self.alpha.id}")
+        self.assertEqual(len(app.download_button), 1)
+        self.assertEqual(app.download_button[0].label, "Save file")
+        self.assertGreaterEqual(len(app.image), 1)
+        self.assertIn("Open in new tab", _ui_text(app))
+        self.assertIn("This link expires in 5 minutes.", _ui_text(app))
+        self.assertTrue(app.checkbox(key=f"vin_sel_{self.alpha.id}").value)
+        self.assertNotIn("Delete", [button.label for button in app.button])
+
+        app.button(key=f"vin_close_bottom_{self.alpha.id}").click().run(timeout=90)
+        self.assertEqual(self.store.downloads, 1)
+        self.assertEqual(len(app.download_button), 0)
+        self.assertEqual([button.label for button in app.button].count("Close preview"), 0)
+        self.assertEqual(app.button(key=f"vin_view_{self.alpha.id}").label, "View / download")
+        self.assertTrue(app.checkbox(key=f"vin_sel_{self.alpha.id}").value)
+
+        app.button(key=f"vin_view_{self.alpha.id}").click().run(timeout=90)
+        self.assertEqual(self.store.downloads, 2)
+        self.assertEqual(app.button(key=f"vin_view_{self.alpha.id}").label, "Hide preview")
+        app.button(key=f"vin_view_{self.alpha.id}").click().run(timeout=90)
+        self.assertEqual(self.store.downloads, 2)
+        self.assertEqual(len(app.download_button), 0)
+
+        app.button(key=f"vin_view_{self.alpha.id}").click().run(timeout=90)
+        app.button(key=f"vin_view_{self.beta.id}").click().run(timeout=90)
+        self.assertEqual(self.store.downloads, 4)
+        self.assertEqual(len(app.download_button), 1)
+        self.assertEqual(app.button(key=f"vin_view_{self.beta.id}").label, "Hide preview")
+        self.assertEqual(app.button(key=f"vin_view_{self.alpha.id}").label, "View / download")
+        self.assertEqual([button.label for button in app.button].count("Close preview"), 2)
+        self.assertTrue(app.checkbox(key=f"vin_sel_{self.alpha.id}").value)
+
+    def test_repair_order_filter_can_show_the_rest_of_the_vin(self):
+        self.harness.role = ROLE_PARTS_MANAGER
+        self.harness.ro_filter = "580317"
+        app = _run_vin_ui()
+        text = _ui_text(app)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertNotIn("beta-photo.jpg", text)
+        self.assertIn("Showing 1 file(s) whose repair order number matches 580317.", text)
+        self.assertIn("There is no delete button.", text)
+        self.assertNotIn("Delete", [button.label for button in app.button])
+
+        app.button(key="vin_ro_show_all").click().run(timeout=90)
+        text = _ui_text(app)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertIn("beta-photo.jpg", text)
+        self.assertEqual(text.count("Matches this repair order search."), 1)
+        self.assertIn("Show only the matching repair order", [button.label for button in app.button])
+
+        app.button(key="vin_ro_show_matches").click().run(timeout=90)
+        text = _ui_text(app)
+        self.assertIn("alpha-scan.pdf", text)
+        self.assertNotIn("beta-photo.jpg", text)
+
+    def test_admin_delete_asks_before_removing_the_file(self):
+        self.harness.role = ROLE_ADMIN
+        app = _run_vin_ui()
+        self.assertIn("Only an admin can delete a file, and that delete is permanent.", _ui_text(app))
+        self.assertNotIn("There is no delete button.", _ui_text(app))
+        self.assertEqual([button.label for button in app.button].count("Delete"), 2)
+
+        app.button(key=f"vin_del_{self.alpha.id}").click().run(timeout=90)
+        confirm = app.button(key=f"vin_del_yes_{self.alpha.id}")
+        self.assertEqual(confirm.label, "Yes, permanently delete alpha-scan.pdf")
+        self.assertIn("This cannot be undone.", _ui_text(app))
+        self.assertEqual([item.id for item in self.store.list_for_vin(VIN_A)], [self.alpha.id, self.beta.id])
+
+        confirm.click().run(timeout=90)
+        self.assertIn("Deleted alpha-scan.pdf.", _ui_text(app))
+        self.assertEqual([item.id for item in self.store.list_for_vin(VIN_A)], [self.beta.id])
+        with self.assertRaises(VinDocumentError):
+            self.store.download(self.alpha.storage_path)
+        self.assertEqual([button.label for button in app.button].count("Delete"), 1)
+        self.assertNotIn("Yes, permanently delete alpha-scan.pdf", _ui_text(app))
 
 
 class _SignedClient:
@@ -974,6 +1409,71 @@ class _TimeoutHttpClient(_UploadClient):
     def upload(self, path, file, file_options=None):
         self.seen_timeout = self._client.timeout
         super().upload(path, file, file_options)
+
+
+class _IndexClient:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.columns = None
+        self.table_name = None
+        self.start = 0
+        self.end = len(self.rows)
+
+    def table(self, name):
+        self.table_name = name
+        return self
+
+    def select(self, columns):
+        self.columns = columns
+        return self
+
+    def range(self, start, end):
+        self.start = start
+        self.end = end
+        return self
+
+    def execute(self):
+        return SimpleNamespace(data=self.rows[self.start : self.end + 1])
+
+
+class _DeleteClient:
+    def __init__(self, fail_remove=False):
+        self.fail_remove = fail_remove
+        self.removed = []
+        self.deleted_ids = []
+        self.events = []
+        self.bucket = None
+        self.table_name = None
+        self.eq_column = None
+        self.eq_value = None
+        self.storage = self
+
+    def from_(self, name):
+        self.bucket = name
+        return self
+
+    def remove(self, paths):
+        if self.fail_remove:
+            raise RuntimeError("storage down")
+        self.removed.extend(paths)
+        self.events.append("remove")
+
+    def table(self, name):
+        self.table_name = name
+        return self
+
+    def delete(self):
+        return self
+
+    def eq(self, column, value):
+        self.eq_column = column
+        self.eq_value = value
+        return self
+
+    def execute(self):
+        self.deleted_ids.append(self.eq_value)
+        self.events.append("delete")
+        return SimpleNamespace(data=[])
 
 
 if __name__ == "__main__":

@@ -13,13 +13,16 @@ from datetime import date
 from lib.vin_documents import (
     BUCKET_NAME,
     TABLE_NAME,
+    FolderSearchResult,
     VinDocument,
+    assert_can_delete_vin_document,
     document_sort_key,
     document_to_row,
     is_eligible_for_removal,
     normalize_vin,
     parse_stored_date,
     prepare_new_document,
+    resolve_folder_search,
     row_to_document,
 )
 
@@ -86,6 +89,36 @@ class SupabaseVinDocumentStore:
         rows = self._select_all(_COLUMNS, vin=key)
         documents = [row_to_document(row) for row in rows]
         return sorted(documents, key=document_sort_key)
+
+    def list_vin_repair_orders(self) -> list[tuple[str, str | None]]:
+        """Read vin and repair order number from Postgres. Bytes stay in storage."""
+        rows = self._select_all("vin,repair_order_number")
+        pairs: list[tuple[str, str | None]] = []
+        for row in rows:
+            vin = normalize_vin(str(row.get("vin") or ""))
+            if not vin:
+                continue
+            number = row.get("repair_order_number")
+            pairs.append((vin, str(number).strip() if number else None))
+        return pairs
+
+    def search_folders(self, query: str) -> FolderSearchResult:
+        """Find folders by VIN or by repair order number."""
+        pairs = self.list_vin_repair_orders()
+        vins = sorted({vin for vin, _number in pairs if vin})
+        return resolve_folder_search(query, vins, pairs)
+
+    def delete(self, document: VinDocument, *, role: str) -> None:
+        """Remove the storage object and the table row.
+
+        The role is checked before either call. A storage failure leaves the
+        row in place so the delete can be tried again. Parts manager and
+        technician roles raise and touch nothing.
+        """
+        assert_can_delete_vin_document(role)
+        if document.storage_path:
+            self._remove_objects([document.storage_path])
+        self.client.table(TABLE_NAME).delete().eq("id", document.id).execute()
 
     def download(self, storage_path: str) -> bytes:
         bucket = self.client.storage.from_(BUCKET_NAME)

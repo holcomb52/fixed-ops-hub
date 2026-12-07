@@ -150,7 +150,7 @@ The repo still contains a leftover `create-next-app` scaffold (`src/`, `package.
 
 Scan reports and other repair-order files, stored in a folder named for the VIN. PDF, Excel (.xlsx), JPEG, and HEIC. Anyone who can open the page can open any file. There is no delete button. A file is removed after 24 months have passed from its repair order date (not the upload date).
 
-On an existing Supabase project, run `supabase/vin_documents.sql` once in the SQL Editor. That creates the `vin_documents` table, the private `vin-documents` storage bucket, and a purge function. It does not delete anything and it does not turn on a schedule. A new project that runs `supabase/schema.sql` already includes the same SQL.
+On an existing Supabase project, run `supabase/vin_documents.sql` once in the SQL Editor. That creates the `vin_documents` table, the private `vin-documents` storage bucket, and a purge function. It does not delete anything and it does not turn on a schedule. Then run `supabase/vin_documents_document_type.sql` before rebooting the app. That adds the required document type column (existing rows become Misc Documents) and raises the bucket file size limit to 200 MB. A new project that runs `supabase/schema.sql` already includes both scripts. This project is on the Pro plan and the project-wide Storage upload limit is already 200 MB. A Free plan project is capped at 50 MB, so files larger than that would still be rejected there.
 
 Technicians sign in with `TECHNICIAN_PASSWORD` and only see this page. `APP_PASSWORD` still opens the rest of the app, including this page. Set the technician password to a different value from `APP_PASSWORD` and `PARTS_MANAGER_PASSWORD`.
 

@@ -85,7 +85,7 @@ Use the **service_role** key from Supabase (not the anon key). After RLS is enab
 - `TECHNICIAN_PASSWORD` — VIN Documents only. Give this password to technicians. It must be different from the other two passwords. If two passwords are the same, the higher role wins (admin, then parts manager, then technician).
 - `OPENAI_API_KEY` — required only for **Warranty Audit** (repair-order photos). Optional `OPENAI_MODEL` defaults to `gpt-4o` and must be vision-capable. Leave the key blank if you do not use that page.
 
-On an existing Supabase project, also run `supabase/warranty_audit_tables.sql` once so the manual and audit history can sync. Run `supabase/vin_documents.sql` once so VIN folders can store files. New projects that run the full `supabase/schema.sql` already include those tables. The VIN script does not delete data and does not schedule a cleanup job.
+On an existing Supabase project, also run `supabase/warranty_audit_tables.sql` once so the manual and audit history can sync. Run `supabase/vin_documents.sql` once so VIN folders can store files, then run `supabase/vin_documents_document_type.sql` before rebooting so each file has a document type and the bucket accepts files up to 200 MB. New projects that run the full `supabase/schema.sql` already include those scripts. The VIN script does not delete data and does not schedule a cleanup job. The project-wide Storage upload limit must be at least 200 MB (already set on this Pro project). A Free plan project is capped at 50 MB.
 
 5. Click **Deploy**.
 

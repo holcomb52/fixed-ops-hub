@@ -7,6 +7,7 @@ read every file. The service_role key bypasses row level security.
 
 from __future__ import annotations
 
+import inspect
 from datetime import date
 
 from lib.vin_documents import (
@@ -24,8 +25,10 @@ from lib.vin_documents import (
 
 _PAGE_SIZE = 1000
 SIGNED_URL_SECONDS = 300
+# storage3's default HTTP timeout is 20 seconds, which is too short for a large file.
+UPLOAD_TIMEOUT_SECONDS = 300
 _COLUMNS = (
-    "id,vin,repair_order_date,repair_order_number,original_filename,"
+    "id,vin,repair_order_date,repair_order_number,document_type,original_filename,"
     "content_type,storage_path,byte_size,uploaded_at"
 )
 
@@ -42,21 +45,26 @@ class SupabaseVinDocumentStore:
         data: bytes,
         repair_order_date: date | None,
         repair_order_number: str | None = None,
+        document_type: str | None = None,
         uploaded_at=None,
     ) -> VinDocument:
-        """Save one file. A partial VIN or a blank repair order number is refused before any bytes are stored."""
+        """Save one file. Invalid metadata is refused before any bytes are stored."""
+        payload = data if isinstance(data, bytes) else bytes(data or b"")
         document = prepare_new_document(
             vin=vin,
             filename=filename,
-            data=data,
+            data=payload,
             repair_order_date=repair_order_date,
             repair_order_number=repair_order_number,
+            document_type=document_type,
             uploaded_at=uploaded_at,
         )
         bucket = self.client.storage.from_(BUCKET_NAME)
-        bucket.upload(
+        _invoke_storage(
+            bucket,
+            "upload",
             document.storage_path,
-            bytes(data),
+            payload,
             file_options={"content-type": document.content_type},
         )
         try:
@@ -80,7 +88,8 @@ class SupabaseVinDocumentStore:
         return sorted(documents, key=document_sort_key)
 
     def download(self, storage_path: str) -> bytes:
-        payload = self.client.storage.from_(BUCKET_NAME).download(storage_path)
+        bucket = self.client.storage.from_(BUCKET_NAME)
+        payload = _invoke_storage(bucket, "download", storage_path)
         if isinstance(payload, str):
             return payload.encode("utf-8")
         return bytes(payload)
@@ -153,6 +162,31 @@ class SupabaseVinDocumentStore:
             if len(batch) < _PAGE_SIZE:
                 return rows
             start += _PAGE_SIZE
+
+
+def _invoke_storage(bucket, method_name: str, *args, **kwargs):
+    """Call a storage method with a long timeout when the client allows it.
+
+    ``upload`` on the current storage3 client does not take a timeout argument.
+    The timeout lives on the httpx client (``bucket._client.timeout``). A client
+    that does accept ``timeout=`` gets that keyword instead.
+    """
+    method = getattr(bucket, method_name)
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "timeout" in parameters:
+        return method(*args, timeout=UPLOAD_TIMEOUT_SECONDS, **kwargs)
+    http = getattr(bucket, "_client", None)
+    previous = getattr(http, "timeout", None) if http is not None else None
+    if http is not None and previous is not None:
+        http.timeout = UPLOAD_TIMEOUT_SECONDS
+    try:
+        return method(*args, **kwargs)
+    finally:
+        if http is not None and previous is not None:
+            http.timeout = previous
 
 
 def _absolute_signed_url(result: object) -> str | None:

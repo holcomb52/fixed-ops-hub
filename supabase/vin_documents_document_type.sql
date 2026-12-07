@@ -1,0 +1,3 @@
+alter table public.vin_documents add column if not exists document_type text not null default 'Misc Documents';
+do $$ begin if not exists (select 1 from pg_constraint where conname = 'vin_documents_document_type_check') then alter table public.vin_documents add constraint vin_documents_document_type_check check (document_type in ('Scan Report','Before Repair Scan Report','After Repair Scan Report','Vehicle Configuration Report','Before Repair Vehicle Configuration Report','After Repair Vehicle Configuration Report','Pictures','Misc Documents')); end if; end $$;
+update storage.buckets set file_size_limit = 209715200 where id = 'vin-documents';

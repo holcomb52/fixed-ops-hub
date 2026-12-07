@@ -44,7 +44,7 @@ try:
         clamp_nav_page,
         current_user_label,
         is_parts_manager,
-        is_technician,
+        is_vin_only_role,
         needs_password_warning,
         require_login,
         sign_out,
@@ -129,10 +129,11 @@ visible_page_names = allowed_pages()
 PAGES = {name: ALL_PAGES[name] for name in visible_page_names if name in ALL_PAGES}
 
 with st.sidebar:
+    vin_only = is_vin_only_role()
     if is_parts_manager():
         brand_tag = "Parts"
-    elif is_technician():
-        brand_tag = "Technician"
+    elif vin_only:
+        brand_tag = current_user_label()
     else:
         brand_tag = "Command Center"
     st.markdown(
@@ -166,21 +167,24 @@ with st.sidebar:
 
     st.session_state.nav_page = clamp_nav_page(st.session_state.nav_page)
 
-    st.markdown('<div class="sidebar-nav-list">', unsafe_allow_html=True)
-    with st.container(key="sidebar_nav"):
-        for page_name in PAGES.keys():
-            slug = page_name.lower().replace(" ", "-")
-            active = st.session_state.nav_page == page_name
-            if st.button(
-                NAV_LABELS.get(page_name, page_name),
-                key=f"sidebar_nav_{slug}",
-                use_container_width=True,
-                type="primary" if active else "secondary",
-            ):
-                if st.session_state.nav_page != page_name:
-                    st.session_state.nav_page = page_name
-                    st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
+    # Technician, advisor, and warranty admin land on VIN Documents.
+    # The page menu is the clutter they should not have to click through.
+    if not vin_only:
+        st.markdown('<div class="sidebar-nav-list">', unsafe_allow_html=True)
+        with st.container(key="sidebar_nav"):
+            for page_name in PAGES.keys():
+                slug = page_name.lower().replace(" ", "-")
+                active = st.session_state.nav_page == page_name
+                if st.button(
+                    NAV_LABELS.get(page_name, page_name),
+                    key=f"sidebar_nav_{slug}",
+                    use_container_width=True,
+                    type="primary" if active else "secondary",
+                ):
+                    if st.session_state.nav_page != page_name:
+                        st.session_state.nav_page = page_name
+                        st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
 
     page = st.session_state.nav_page
 

@@ -238,8 +238,8 @@ def _kind_for(item: ExportItem) -> str:
     name = (item.filename or "").lower()
     if content_type == "application/pdf" or name.endswith(".pdf"):
         return "pdf"
-    if content_type in {"image/jpeg", "image/heic", "image/heif"} or name.endswith(
-        (".jpg", ".jpeg", ".heic", ".heif")
+    if content_type in {"image/jpeg", "image/png", "image/heic", "image/heif"} or name.endswith(
+        (".jpg", ".jpeg", ".png", ".heic", ".heif")
     ):
         return "image"
     if "spreadsheet" in content_type or "excel" in content_type or name.endswith(

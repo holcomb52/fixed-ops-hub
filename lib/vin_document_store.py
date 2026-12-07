@@ -18,6 +18,7 @@ from lib.vin_documents import (
     assert_can_delete_vin_document,
     document_sort_key,
     document_to_row,
+    library_sort_key,
     is_eligible_for_removal,
     normalize_vin,
     parse_stored_date,
@@ -90,6 +91,12 @@ class SupabaseVinDocumentStore:
         documents = [row_to_document(row) for row in rows]
         return sorted(documents, key=document_sort_key)
 
+    def list_all(self) -> list[VinDocument]:
+        """Every file in the vault, newest upload first."""
+        rows = self._select_all(_COLUMNS)
+        documents = [row_to_document(row) for row in rows]
+        return sorted(documents, key=library_sort_key)
+
     def list_vin_repair_orders(self) -> list[tuple[str, str | None]]:
         """Read vin and repair order number from Postgres. Bytes stay in storage."""
         rows = self._select_all("vin,repair_order_number")
@@ -112,8 +119,8 @@ class SupabaseVinDocumentStore:
         """Remove the storage object and the table row.
 
         The role is checked before either call. A storage failure leaves the
-        row in place so the delete can be tried again. Parts manager and
-        technician roles raise and touch nothing.
+        row in place so the delete can be tried again. Parts manager,
+        technician, advisor, and warranty admin roles raise and touch nothing.
         """
         assert_can_delete_vin_document(role)
         if document.storage_path:

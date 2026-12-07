@@ -9,6 +9,7 @@ from io import BytesIO
 import streamlit as st
 from openpyxl import load_workbook
 
+from lib.app_auth import ROLE_ADMIN, current_role
 from lib.page_ui import html_text, page_hero, section_title
 from lib.supabase_client import get_supabase
 from lib.vin_document_pdf import (
@@ -33,10 +34,11 @@ from lib.vin_documents import (
     clean_document_type,
     clean_repair_order_number,
     documents_for_export,
+    documents_matching_repair_order,
     export_pdf_filename,
     filter_documents_by_type,
     format_byte_size,
-    resolve_vin_search,
+    repair_order_matches,
     validate_upload_vin,
     vin_document_type_sql,
     vin_documents_sql,
@@ -53,12 +55,7 @@ def render() -> None:
         ),
         unsafe_allow_html=True,
     )
-    st.caption(
-        "PDF, Excel (.xlsx), JPEG, and HEIC, up to 200 MB each. "
-        "Anyone signed in can open any file. "
-        "A file is removed automatically 24 months after its repair order date. "
-        "There is no delete button."
-    )
+    st.caption(_vault_caption(current_role()))
 
     client = get_supabase()
     if client is None:
@@ -73,10 +70,13 @@ def render() -> None:
     _run_retention(store)
 
     query = st.text_input(
-        "VIN",
+        "VIN or repair order number",
         key="vin_search_text",
-        placeholder="Full or partial VIN",
-        help="Spaces are removed and letters are uppercased. A partial VIN opens matching folders.",
+        placeholder="Full or partial VIN, or RO number",
+        help=(
+            "A VIN search ignores spaces and uppercases letters. "
+            "A repair order number matches the full number or part of it."
+        ),
     )
     if st.button("Open folder", type="primary"):
         _open_query(store, query)
@@ -91,7 +91,7 @@ def render() -> None:
         _render_matches(matches)
         return
     if not open_vin:
-        st.info("Enter a VIN to open its folder.")
+        st.info("Enter a VIN or repair order number to open its folder.")
         return
 
     _render_folder(store, open_vin)
@@ -121,9 +121,20 @@ def _run_retention(store: SupabaseVinDocumentStore) -> None:
         )
 
 
+def _vault_caption(role: str) -> str:
+    text = (
+        "PDF, Excel (.xlsx), JPEG, and HEIC, up to 200 MB each. "
+        "Anyone signed in can open any file. "
+        "A file is removed automatically 24 months after its repair order date. "
+    )
+    if role == ROLE_ADMIN:
+        return text + "Only an admin can delete a file, and that delete is permanent."
+    return text + "There is no delete button."
+
+
 def _open_query(store: SupabaseVinDocumentStore, query: str) -> None:
     try:
-        result = resolve_vin_search(query, store.list_vins())
+        result = store.search_folders(query)
     except VinDocumentError as exc:
         st.error(str(exc))
         return
@@ -134,30 +145,78 @@ def _open_query(store: SupabaseVinDocumentStore, query: str) -> None:
         return
     st.session_state["vin_search_note"] = ""
     st.session_state.pop("vin_export_pdf", None)
+    _close_preview()
+    st.session_state.pop("vin_delete_confirm", None)
+    st.session_state["vin_ro_query"] = result.repair_order_query
+    st.session_state["vin_ro_show_all"] = False
     if result.open_vin:
         st.session_state["vin_open_vin"] = result.open_vin
         st.session_state["vin_search_matches"] = []
-        if result.open_vin != result.normalized_query:
+        st.session_state["vin_ro_filter"] = result.repair_order_filter or ""
+        if result.repair_order_filter:
             st.session_state["vin_search_note"] = (
-                f"Opened {result.open_vin}, the folder that matches {result.normalized_query}."
+                f"Opened {result.open_vin}, the folder with a repair order "
+                f"matching {result.repair_order_filter}."
+            )
+        elif (
+            result.vin_query_valid
+            and not result.start_empty_folder
+            and result.open_vin != result.normalized_vin_query
+        ):
+            st.session_state["vin_search_note"] = (
+                f"Opened {result.open_vin}, the folder that matches {result.normalized_vin_query}."
             )
     else:
         st.session_state["vin_open_vin"] = ""
-        st.session_state["vin_search_matches"] = result.matches
+        st.session_state["vin_ro_filter"] = ""
+        st.session_state["vin_search_matches"] = [
+            {
+                "vin": hit.vin,
+                "repair_order_numbers": list(hit.repair_order_numbers),
+                "matched_by_repair_order": hit.matched_by_repair_order,
+            }
+            for hit in result.hits
+        ]
     st.rerun()
 
 
-def _render_matches(matches: list[str]) -> None:
+def _render_matches(matches: list) -> None:
     st.markdown(
-        section_title("Matching VINs", "Pick a folder. The search matched more than one VIN."),
+        section_title(
+            "Matching folders",
+            "More than one VIN matches this VIN or repair order number. "
+            "Each line shows the repair order numbers on that folder.",
+        ),
         unsafe_allow_html=True,
     )
-    for vin in matches:
-        if st.button(vin, key=f"vin_match_{vin}", use_container_width=True):
+    for item in matches:
+        if isinstance(item, str):
+            vin = item
+            numbers: list[str] = []
+            by_ro = False
+        else:
+            vin = str(item.get("vin") or "")
+            numbers = [str(number) for number in (item.get("repair_order_numbers") or []) if number]
+            by_ro = bool(item.get("matched_by_repair_order"))
+        if not vin:
+            continue
+        ros = ", ".join(numbers) or "No repair order number"
+        if st.button(f"{vin}  ·  RO {ros}", key=f"vin_match_{vin}", use_container_width=True):
             st.session_state["vin_open_vin"] = vin
             st.session_state["vin_search_matches"] = []
             st.session_state["vin_search_note"] = ""
             st.session_state.pop("vin_export_pdf", None)
+            _close_preview()
+            st.session_state.pop("vin_delete_confirm", None)
+            st.session_state["vin_ro_show_all"] = False
+            query = str(st.session_state.get("vin_ro_query") or "")
+            if by_ro and query:
+                st.session_state["vin_ro_filter"] = query
+                st.session_state["vin_search_note"] = (
+                    f"Opened {vin}, the folder with a repair order matching {query}."
+                )
+            else:
+                st.session_state["vin_ro_filter"] = ""
             st.rerun()
 
 
@@ -165,7 +224,12 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
     if st.button("Back to search"):
         st.session_state["vin_open_vin"] = ""
         st.session_state["vin_search_matches"] = []
+        st.session_state["vin_ro_filter"] = ""
+        st.session_state["vin_ro_show_all"] = False
+        st.session_state["vin_ro_query"] = ""
         st.session_state.pop("vin_export_pdf", None)
+        _close_preview()
+        st.session_state.pop("vin_delete_confirm", None)
         st.rerun()
 
     try:
@@ -182,6 +246,9 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
             st.success(f"Added {flash['saved']} file(s) to {vin}.")
         for message in flash.get("errors") or []:
             st.error(message)
+    deleted_name = st.session_state.pop("vin_delete_flash", None)
+    if deleted_name:
+        st.success(f"Deleted {deleted_name}.")
 
     st.subheader(vin)
     count = len(documents)
@@ -195,24 +262,34 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
             ),
             unsafe_allow_html=True,
         )
-        type_filter = st.selectbox(
-            "Filter by document type",
-            options=(ALL_DOCUMENT_TYPES, *DOCUMENT_TYPES),
-            key=f"vin_type_filter_{vin}",
-        )
-        shown = filter_documents_by_type(documents, type_filter)
-        if type_filter != ALL_DOCUMENT_TYPES:
-            st.caption(f"{len(shown)} of {count} file(s) are {type_filter}.")
-        if not shown:
-            st.info(f"No {type_filter} files in this folder.")
-        else:
-            current_type = None
-            for document in shown:
-                if document.document_type != current_type:
-                    current_type = document.document_type
-                    st.markdown(f"**{html_text(current_type)}**")
-                _render_file(store, document)
-        _render_export(store, vin, shown)
+        scoped = _render_repair_order_scope(documents)
+        if scoped:
+            type_filter = st.selectbox(
+                "Filter by document type",
+                options=(ALL_DOCUMENT_TYPES, *DOCUMENT_TYPES),
+                key=f"vin_type_filter_{vin}",
+            )
+            shown = filter_documents_by_type(scoped, type_filter)
+            if type_filter != ALL_DOCUMENT_TYPES:
+                st.caption(f"{len(shown)} of {len(scoped)} file(s) are {type_filter}.")
+            if not shown:
+                st.info(f"No {type_filter} files in this folder.")
+            else:
+                current_type = None
+                highlight_query = _highlight_query()
+                for document in shown:
+                    if document.document_type != current_type:
+                        current_type = document.document_type
+                        st.markdown(f"**{html_text(current_type)}**")
+                    _render_file(
+                        store,
+                        document,
+                        highlight=bool(
+                            highlight_query
+                            and repair_order_matches(document.repair_order_number, highlight_query)
+                        ),
+                    )
+            _render_export(store, vin, shown)
 
     st.markdown(
         section_title(
@@ -224,7 +301,50 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
     _render_upload(store, vin)
 
 
-def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None:
+def _render_repair_order_scope(documents: list[VinDocument]) -> list[VinDocument]:
+    """Limit the folder to the repair order search, with a way back to every file."""
+    query = str(st.session_state.get("vin_ro_filter") or "")
+    if not query:
+        return documents
+    if st.session_state.get("vin_ro_show_all"):
+        st.caption(
+            f"Showing every file for this VIN. "
+            f"Files whose repair order number matches {query} are marked."
+        )
+        if st.button("Show only the matching repair order", key="vin_ro_show_matches"):
+            st.session_state["vin_ro_show_all"] = False
+            st.rerun()
+        return documents
+    matched = documents_matching_repair_order(documents, query)
+    st.info(f"Showing {len(matched)} file(s) whose repair order number matches {query}.")
+    if st.button("Show all files for this VIN", key="vin_ro_show_all"):
+        st.session_state["vin_ro_show_all"] = True
+        st.rerun()
+    return matched
+
+
+def _highlight_query() -> str:
+    if not st.session_state.get("vin_ro_show_all"):
+        return ""
+    return str(st.session_state.get("vin_ro_filter") or "")
+
+
+def _close_preview() -> None:
+    """Drop the one open preview. The next file to open replaces it."""
+    st.session_state.pop("vin_loaded", None)
+
+
+def _preview_open(document_id: str) -> bool:
+    loaded = st.session_state.get("vin_loaded") or {}
+    return loaded.get("id") == document_id and bool(loaded.get("data"))
+
+
+def _render_file(
+    store: SupabaseVinDocumentStore,
+    document: VinDocument,
+    *,
+    highlight: bool = False,
+) -> None:
     st.divider()
     select_col, name_col, date_col, ro_col, action_col = st.columns([1.1, 3.2, 1.5, 1.4, 1.6])
     with select_col:
@@ -237,6 +357,8 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
             unsafe_allow_html=True,
         )
         st.caption(f"{format_byte_size(document.byte_size)} · uploaded {document.uploaded_at:%m/%d/%Y}")
+        if highlight:
+            st.caption("Matches this repair order search.")
     with date_col:
         st.caption("Repair order date")
         st.write(document.repair_order_date.strftime("%m/%d/%Y"))
@@ -247,16 +369,26 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
     with action_col:
         if too_large_for_page:
             st.caption("Use the link below")
-        elif st.button("View / download", key=f"vin_view_{document.id}"):
-            try:
-                payload = store.download(document.storage_path)
-            except Exception as exc:
-                st.error(_storage_message(exc))
-            else:
-                st.session_state["vin_loaded"] = {
-                    "id": document.id,
-                    "data": payload,
-                }
+        else:
+            open_now = _preview_open(document.id)
+            if st.button(
+                "Hide preview" if open_now else "View / download",
+                key=f"vin_view_{document.id}",
+            ):
+                if open_now:
+                    _close_preview()
+                    st.rerun()
+                try:
+                    payload = store.download(document.storage_path)
+                except Exception as exc:
+                    st.error(_storage_message(exc))
+                else:
+                    # One slot. Opening this file closes whichever preview was open.
+                    st.session_state["vin_loaded"] = {
+                        "id": document.id,
+                        "data": payload,
+                    }
+                    st.rerun()
     if too_large_for_page:
         _open_in_new_tab(store, document)
         st.caption(
@@ -264,28 +396,75 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
             "Use Open in new tab to download it. "
             "Files over 25 MB are not loaded into this page."
         )
-        return
-    loaded = st.session_state.get("vin_loaded") or {}
-    if loaded.get("id") == document.id and loaded.get("data"):
-        st.download_button(
-            "Save file",
-            data=loaded["data"],
-            file_name=document.original_filename,
-            mime=document.content_type or "application/octet-stream",
-            key=f"vin_save_{document.id}",
+    elif _preview_open(document.id):
+        loaded = st.session_state.get("vin_loaded") or {}
+        _render_preview_panel(store, document, loaded["data"])
+    _render_delete(store, document)
+
+
+def _render_preview_panel(
+    store: SupabaseVinDocumentStore,
+    document: VinDocument,
+    data: bytes,
+) -> None:
+    """Save, signed link, and preview. Close sits at the top and the bottom."""
+    if st.button("Close preview", key=f"vin_close_top_{document.id}"):
+        _close_preview()
+        st.rerun()
+    st.download_button(
+        "Save file",
+        data=data,
+        file_name=document.original_filename,
+        mime=document.content_type or "application/octet-stream",
+        key=f"vin_save_{document.id}",
+    )
+    _open_in_new_tab(store, document)
+    if inline_preview_allowed(
+        document.content_type,
+        document.original_filename,
+        document.byte_size,
+    ):
+        _preview(document, data)
+    else:
+        st.caption(
+            "This file is too large to preview here. "
+            "Save file downloads the original. Open in new tab opens it from storage."
         )
-        _open_in_new_tab(store, document)
-        if inline_preview_allowed(
-            document.content_type,
-            document.original_filename,
-            document.byte_size,
+    if st.button("Close preview", key=f"vin_close_bottom_{document.id}"):
+        _close_preview()
+        st.rerun()
+
+
+def _render_delete(store: SupabaseVinDocumentStore, document: VinDocument) -> None:
+    """Admin only. The store checks the role again before it removes anything."""
+    if current_role() != ROLE_ADMIN:
+        return
+    if st.session_state.get("vin_delete_confirm") == document.id:
+        st.warning(f"Delete {document.original_filename}? This cannot be undone.")
+        if st.button(
+            f"Yes, permanently delete {document.original_filename}",
+            key=f"vin_del_yes_{document.id}",
         ):
-            _preview(document, loaded["data"])
-        else:
-            st.caption(
-                "This file is too large to preview here. "
-                "Save file downloads the original. Open in new tab opens it from storage."
-            )
+            try:
+                store.delete(document, role=current_role())
+            except VinDocumentError as exc:
+                st.error(str(exc))
+                return
+            except Exception as exc:
+                st.error(_storage_message(exc))
+                return
+            if _preview_open(document.id):
+                _close_preview()
+            st.session_state.pop("vin_delete_confirm", None)
+            st.session_state["vin_delete_flash"] = document.original_filename
+            st.rerun()
+        if st.button("Cancel", key=f"vin_del_cancel_{document.id}"):
+            st.session_state.pop("vin_delete_confirm", None)
+            st.rerun()
+        return
+    if st.button("Delete", key=f"vin_del_{document.id}"):
+        st.session_state["vin_delete_confirm"] = document.id
+        st.rerun()
 
 
 def _render_export(store: SupabaseVinDocumentStore, vin: str, documents: list[VinDocument]) -> None:

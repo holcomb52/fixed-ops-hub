@@ -14,8 +14,15 @@ from pypdf import PdfReader
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-from lib.vin_document_pdf import ExportItem, export_selected_to_pdf, heic_to_jpeg
-from lib.vin_document_store import SupabaseVinDocumentStore
+from lib.vin_document_pdf import (
+    PDF_PREVIEW_PAGE_LIMIT,
+    ExportItem,
+    PdfExportError,
+    export_selected_to_pdf,
+    heic_to_jpeg,
+    pdf_preview_pages,
+)
+from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
 from lib.vin_documents import (
     MemoryVinDocumentStore,
     VinDocumentError,
@@ -25,11 +32,22 @@ from lib.vin_documents import (
     is_eligible_for_removal,
     prepare_new_document,
     resolve_vin_search,
+    row_to_document,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
 VIN_A = "1C4RJFBG1LC123456"
 VIN_B = "2T1BURHE0JC123456"
+
+
+def _multipage_pdf(pages: int) -> bytes:
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=letter)
+    for index in range(pages):
+        pdf.drawString(72, 720, f"PAGE-{index + 1}")
+        pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
 
 
 def _pdf(text: str, second: str = "") -> bytes:
@@ -95,12 +113,14 @@ class VinFolderTests(unittest.TestCase):
             filename="brake.jpg",
             data=_jpeg(),
             repair_order_date=date(2026, 4, 9),
+            repair_order_number="580318",
         )
         store.upload(
             vin=VIN_B.lower(),
             filename="other.pdf",
             data=_pdf("OTHER-B"),
             repair_order_date=date(2026, 1, 5),
+            repair_order_number="580319",
         )
         folder = store.list_for_vin(" 1C4RJFBG1LC123456 ")
         self.assertEqual([item.vin for item in folder], [VIN_A, VIN_A])
@@ -117,7 +137,7 @@ class VinFolderTests(unittest.TestCase):
     def test_upload_metadata_includes_repair_order_date(self):
         uploaded_at = datetime(2026, 12, 1, 15, 4, tzinfo=timezone.utc)
         document = prepare_new_document(
-            vin=" ab c123 ",
+            vin=" 1c4 rjfbg1lc123456 ",
             filename="scan report.pdf",
             data=_pdf("SCAN"),
             repair_order_date=date(2026, 3, 2),
@@ -125,23 +145,25 @@ class VinFolderTests(unittest.TestCase):
             uploaded_at=uploaded_at,
         )
         row = document_to_row(document)
-        self.assertEqual(row["vin"], "ABC123")
+        self.assertEqual(row["vin"], VIN_A)
         self.assertEqual(row["repair_order_date"], "2026-03-02")
         self.assertEqual(row["repair_order_number"], "580317")
         self.assertEqual(row["original_filename"], "scan report.pdf")
         self.assertEqual(row["content_type"], "application/pdf")
         self.assertEqual(row["uploaded_at"], "2026-12-01T15:04:00+00:00")
         self.assertEqual(row["byte_size"], document.byte_size)
-        self.assertTrue(row["storage_path"].startswith("ABC123/"))
+        self.assertTrue(row["storage_path"].startswith(VIN_A + "/"))
         self.assertNotIn("user_id", row)
         self.assertNotIn("uploaded_by", row)
-        with self.assertRaises(VinDocumentError):
+        with self.assertRaises(VinDocumentError) as missing_date:
             prepare_new_document(
                 vin=VIN_A,
                 filename="scan.pdf",
                 data=_pdf("SCAN"),
                 repair_order_date=None,
+                repair_order_number="580317",
             )
+        self.assertEqual(str(missing_date.exception), "Repair order date is required.")
 
     def test_search_matches_full_and_partial_vins(self):
         known = [VIN_A, VIN_B, "3FAHP0HA6AR123999"]
@@ -158,6 +180,13 @@ class VinFolderTests(unittest.TestCase):
         self.assertEqual(fresh.open_vin, "JH4KA8270MC000000")
         self.assertTrue(fresh.start_empty_folder)
         self.assertEqual(fresh.matches, [])
+        partial_one = resolve_vin_search("lc123", known)
+        self.assertEqual(partial_one.open_vin, VIN_A)
+        self.assertEqual(partial_one.matches, [VIN_A])
+        # Search still accepts a VIN that upload would reject.
+        forbidden = resolve_vin_search("1c4rjfbg1lc12345i", known)
+        self.assertEqual(forbidden.open_vin, "1C4RJFBG1LC12345I")
+        self.assertTrue(forbidden.start_empty_folder)
         with self.assertRaises(VinDocumentError):
             resolve_vin_search("1C4-RJ", known)
 
@@ -168,6 +197,7 @@ class VinFolderTests(unittest.TestCase):
                 filename="notes.xls",
                 data=b"not-excel",
                 repair_order_date=date(2026, 1, 1),
+                repair_order_number="580317",
             )
         with self.assertRaises(VinDocumentError):
             prepare_new_document(
@@ -175,7 +205,105 @@ class VinFolderTests(unittest.TestCase):
                 filename="scan.pdf",
                 data=b"hello",
                 repair_order_date=date(2026, 1, 1),
+                repair_order_number="580317",
             )
+
+    def test_upload_requires_full_vin_and_repair_order_number(self):
+        store = MemoryVinDocumentStore()
+        kept = store.upload(
+            vin=VIN_A,
+            filename="kept.pdf",
+            data=_pdf("KEPT"),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="580317",
+        )
+        rejected = [
+            ("1C4RJFBG1LC12345", "580317", "Enter the full 17-character VIN."),
+            ("1C4RJFBG1LC1234567", "580317", "Enter the full 17-character VIN."),
+            ("   ", "580317", "Enter the full 17-character VIN."),
+            ("1C4RJFBG1LC12345I", "580317", "A VIN cannot contain the letters I, O, or Q."),
+            ("1c4rjfbg1lc12345o", "580317", "A VIN cannot contain the letters I, O, or Q."),
+            ("1C4RJFBG1LC12345Q", "580317", "A VIN cannot contain the letters I, O, or Q."),
+            ("1C4RJFBG1LC1234-6", "580317", "Use letters and numbers only."),
+            (VIN_A, "", "Repair order number is required."),
+            (VIN_A, "   ", "Repair order number is required."),
+            (VIN_A, None, "Repair order number is required."),
+            (VIN_A, "R" * 65, "Repair order number must be 64 characters or fewer."),
+        ]
+        for vin, ro, message in rejected:
+            with self.subTest(vin=vin, ro=ro):
+                with self.assertRaises(VinDocumentError) as caught:
+                    store.upload(
+                        vin=vin,
+                        filename="scan.pdf",
+                        data=_pdf("SCAN"),
+                        repair_order_date=date(2026, 3, 2),
+                        repair_order_number=ro,
+                    )
+                self.assertEqual(str(caught.exception), message)
+        self.assertEqual([item.id for item in store.list_for_vin(VIN_A)], [kept.id])
+
+        omitted = MemoryVinDocumentStore()
+        with self.assertRaises(VinDocumentError) as missing_ro:
+            omitted.upload(
+                vin=" 1c4 rjfbg1lc123456 ",
+                filename="scan.pdf",
+                data=_pdf("SCAN"),
+                repair_order_date=date(2026, 3, 2),
+            )
+        self.assertEqual(str(missing_ro.exception), "Repair order number is required.")
+        self.assertEqual(omitted.list_vins(), [])
+
+        client = _UploadClient()
+        remote = SupabaseVinDocumentStore(client)
+        with self.assertRaises(VinDocumentError) as partial:
+            remote.upload(
+                vin="1C4 RJ",
+                filename="scan.pdf",
+                data=_pdf("SCAN"),
+                repair_order_date=date(2026, 4, 2),
+                repair_order_number="RO-9",
+            )
+        self.assertEqual(str(partial.exception), "Enter the full 17-character VIN.")
+        with self.assertRaises(VinDocumentError) as blank_ro:
+            remote.upload(
+                vin=VIN_A,
+                filename="scan.pdf",
+                data=_pdf("SCAN"),
+                repair_order_date=date(2026, 4, 2),
+                repair_order_number=" \n ",
+            )
+        self.assertEqual(str(blank_ro.exception), "Repair order number is required.")
+        self.assertNotIn("path", client.sink)
+        self.assertNotIn("row", client.sink)
+        self.assertNotIn("file", client.sink)
+
+        saved = prepare_new_document(
+            vin=" 1c4rjfbg1lc123456 ",
+            filename="scan.pdf",
+            data=_pdf("SCAN"),
+            repair_order_date=date(2026, 4, 2),
+            repair_order_number=" RO 9 ",
+        )
+        self.assertEqual(saved.vin, VIN_A)
+        self.assertEqual(len(saved.vin), 17)
+        self.assertEqual(saved.repair_order_number, "RO 9")
+
+        legacy = row_to_document(
+            {
+                "id": "old-row",
+                "vin": VIN_A,
+                "repair_order_date": "2026-03-02",
+                "repair_order_number": None,
+                "original_filename": "old.pdf",
+                "content_type": "application/pdf",
+                "storage_path": f"{VIN_A}/old-row/old.pdf",
+                "byte_size": 4,
+                "uploaded_at": "2026-03-02T00:00:00+00:00",
+            }
+        )
+        self.assertIsNone(legacy.repair_order_number)
+        self.assertEqual(legacy.vin, VIN_A)
 
 
 class PdfExportTests(unittest.TestCase):
@@ -186,24 +314,28 @@ class PdfExportTests(unittest.TestCase):
             filename="keep.pdf",
             data=_pdf("KEEP-ALPHA", "PAGE-TWO-KEEP"),
             repair_order_date=date(2026, 1, 2),
+            repair_order_number="580317",
         )
         drop_pdf = store.upload(
             vin=VIN_A,
             filename="drop.pdf",
             data=_pdf("DROP-BETA"),
             repair_order_date=date(2026, 2, 2),
+            repair_order_number="580318",
         )
         excel = store.upload(
             vin=VIN_A,
             filename="scan.xlsx",
             data=_xlsx([("Check", "Result"), ("Brake", "PASS-9941")], formula="=A1+3"),
             repair_order_date=date(2026, 3, 2),
+            repair_order_number="580319",
         )
         photo = store.upload(
             vin=VIN_A,
             filename="brake-photo.jpg",
             data=_jpeg(),
             repair_order_date=date(2026, 3, 3),
+            repair_order_number="580320",
         )
         folder = store.list_for_vin(VIN_A)
         selected = documents_for_export(folder, {keep_pdf.id, excel.id})
@@ -248,6 +380,18 @@ class PdfExportTests(unittest.TestCase):
         )
         self.assertEqual(_pages(combined), 2)
 
+    def test_pdf_preview_is_page_images_capped_at_ten(self):
+        images, total = pdf_preview_pages(_pdf("PAGE-ONE", "PAGE-TWO"))
+        self.assertEqual(total, 2)
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all(item.startswith(b"\x89PNG\r\n\x1a\n") for item in images))
+        many, count = pdf_preview_pages(_multipage_pdf(PDF_PREVIEW_PAGE_LIMIT + 2))
+        self.assertEqual(count, PDF_PREVIEW_PAGE_LIMIT + 2)
+        self.assertEqual(len(many), PDF_PREVIEW_PAGE_LIMIT)
+        self.assertEqual(PDF_PREVIEW_PAGE_LIMIT, 10)
+        with self.assertRaises(PdfExportError):
+            pdf_preview_pages(b"not-a-pdf")
+
 
 class RetentionTests(unittest.TestCase):
     def test_younger_than_24_months_is_kept_and_older_is_removed(self):
@@ -268,6 +412,7 @@ class RetentionTests(unittest.TestCase):
             filename="young.pdf",
             data=young_bytes,
             repair_order_date=young_ro,
+            repair_order_number="580317",
             uploaded_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
         )
         old = store.upload(
@@ -275,6 +420,7 @@ class RetentionTests(unittest.TestCase):
             filename="old.pdf",
             data=old_bytes,
             repair_order_date=old_ro,
+            repair_order_number="580318",
             uploaded_at=datetime(2026, 6, 14, tzinfo=timezone.utc),
         )
         removed = store.purge_expired(as_of)
@@ -352,9 +498,33 @@ class RetentionTests(unittest.TestCase):
                 filename="scan.pdf",
                 data=_pdf("SCAN"),
                 repair_order_date=date(2026, 4, 2),
+                repair_order_number="RO-9",
             )
         self.assertTrue(failing.sink["removed"])
         self.assertTrue(failing.sink["removed"][0].startswith(VIN_A + "/"))
+
+    def test_signed_download_url_is_absolute_and_short_lived(self):
+        path = f"{VIN_A}/doc/scan.pdf"
+        client = _SignedClient({"signedURL": "https://example.test/object?token=abc&x=1"})
+        url = SupabaseVinDocumentStore(client).signed_download_url(path)
+        self.assertEqual(url, "https://example.test/object?token=abc&x=1")
+        self.assertEqual(client.bucket, "vin-documents")
+        self.assertEqual(client.path, path)
+        self.assertEqual(client.expires_in, SIGNED_URL_SECONDS)
+        self.assertEqual(SIGNED_URL_SECONDS, 300)
+        camel = _SignedClient({"signedUrl": "https://example.test/other"})
+        self.assertEqual(
+            SupabaseVinDocumentStore(camel).signed_download_url(path),
+            "https://example.test/other",
+        )
+        self.assertIsNone(
+            SupabaseVinDocumentStore(
+                _SignedClient({"signedURL": "/object/sign/file"})
+            ).signed_download_url(path)
+        )
+        self.assertIsNone(
+            SupabaseVinDocumentStore(_SignedClient({})).signed_download_url(path)
+        )
 
 
 class SqlSetupTests(unittest.TestCase):
@@ -380,6 +550,36 @@ class SqlSetupTests(unittest.TestCase):
         self.assertNotIn("Delete", view)
         self.assertIn("Export to PDF", view)
         self.assertIn("documents_for_export", view)
+        self.assertNotIn("(optional)", view)
+        self.assertIn('st.text_input(\n            "Repair order number",', view)
+        self.assertIn("validate_upload_vin", view)
+        self.assertIn("clean_repair_order_number", view)
+        self.assertIn("Repair order date is required.", view)
+        self.assertNotIn("<iframe", view)
+        self.assertNotIn("data:application/pdf", view)
+        self.assertNotIn("base64", view)
+        self.assertIn("pdf_preview_pages", view)
+        self.assertIn("Open in new tab", view)
+        self.assertIn('mime=document.content_type or "application/octet-stream"', view)
+        self.assertIn("file_name=document.original_filename", view)
+
+
+class _SignedClient:
+    def __init__(self, result):
+        self.result = result
+        self.storage = self
+        self.bucket = None
+        self.path = None
+        self.expires_in = None
+
+    def from_(self, name):
+        self.bucket = name
+        return self
+
+    def create_signed_url(self, path, expires_in):
+        self.path = path
+        self.expires_in = expires_in
+        return self.result
 
 
 class _PurgeClient:

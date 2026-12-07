@@ -23,6 +23,7 @@ from lib.vin_documents import (
 )
 
 _PAGE_SIZE = 1000
+SIGNED_URL_SECONDS = 300
 _COLUMNS = (
     "id,vin,repair_order_date,repair_order_number,original_filename,"
     "content_type,storage_path,byte_size,uploaded_at"
@@ -43,6 +44,7 @@ class SupabaseVinDocumentStore:
         repair_order_number: str | None = None,
         uploaded_at=None,
     ) -> VinDocument:
+        """Save one file. A partial VIN or a blank repair order number is refused before any bytes are stored."""
         document = prepare_new_document(
             vin=vin,
             filename=filename,
@@ -82,6 +84,22 @@ class SupabaseVinDocumentStore:
         if isinstance(payload, str):
             return payload.encode("utf-8")
         return bytes(payload)
+
+    def signed_download_url(
+        self,
+        storage_path: str,
+        expires_in: int = SIGNED_URL_SECONDS,
+    ) -> str | None:
+        """Short-lived absolute URL for a new browser tab.
+
+        This is not embedded. Chrome blocks a PDF placed in an iframe, including
+        many cross-origin signed URLs. A normal link the person clicks is fine.
+        """
+        result = self.client.storage.from_(BUCKET_NAME).create_signed_url(
+            storage_path,
+            expires_in,
+        )
+        return _absolute_signed_url(result)
 
     def purge_expired(self, as_of: date) -> list[str]:
         """Delete storage objects and rows whose repair order date is 24 months old.
@@ -135,3 +153,29 @@ class SupabaseVinDocumentStore:
             if len(batch) < _PAGE_SIZE:
                 return rows
             start += _PAGE_SIZE
+
+
+def _absolute_signed_url(result: object) -> str | None:
+    """Pull an http(s) URL out of the storage client's signed-url response."""
+    if isinstance(result, dict) and isinstance(result.get("data"), dict):
+        nested = result.get("data")
+        if not any(key in result for key in ("signedURL", "signedUrl", "signed_url")):
+            result = nested
+    url = ""
+    if isinstance(result, str):
+        url = result.strip()
+    elif isinstance(result, dict):
+        for key in ("signedURL", "signedUrl", "signed_url"):
+            value = result.get(key)
+            if value:
+                url = str(value).strip()
+                break
+    else:
+        for key in ("signedURL", "signedUrl", "signed_url"):
+            value = getattr(result, key, None)
+            if value:
+                url = str(value).strip()
+                break
+    if url.startswith("https://") or url.startswith("http://"):
+        return url
+    return None

@@ -4,10 +4,10 @@ A folder is the normalized VIN. One VIN can hold files from more than one
 repair order. Each file stores its own repair order date, and that date — not
 the upload time — is the 24-month retention clock.
 
-The rest of Fixed Ops Hub stores a VIN as free text (the warranty audit field
-is a plain text box and does not require 17 characters). This module follows
-that: letters and numbers, spaces removed, uppercased, 1 to 32 characters.
-Search matches a full VIN and a partial VIN.
+Search still accepts a partial VIN: letters and numbers, spaces removed,
+uppercased, 1 to 32 characters. Saving a file requires the full VIN (exactly
+17 letters and digits, with I, O, and Q excluded), a repair order number, and
+a repair order date.
 """
 
 from __future__ import annotations
@@ -30,6 +30,9 @@ TABLE_NAME = "vin_documents"
 SQL_FILE = Path(__file__).resolve().parent.parent / "supabase" / "vin_documents.sql"
 
 _VIN_RE = re.compile(r"^[A-Z0-9]{1,32}$")
+_UPLOAD_VIN_CHARS_RE = re.compile(r"^[A-Z0-9]{17}$")
+_UPLOAD_VIN_FORBIDDEN_RE = re.compile(r"[IOQ]")
+FULL_VIN_LENGTH = 17
 _HEIF_BRANDS = {
     b"heic",
     b"heix",
@@ -80,11 +83,31 @@ def normalize_vin(value: str) -> str:
 
 
 def validate_vin(vin: str) -> str | None:
-    """Return an error message, or None when the VIN can name a folder."""
+    """Return an error message, or None when a search may use this VIN.
+
+    The value must already be normalized. A partial VIN is allowed here.
+    Saving a file uses :func:`validate_upload_vin` instead.
+    """
     if not vin:
         return "Enter a VIN."
     if not _VIN_RE.fullmatch(vin):
         return "Use letters and numbers only, up to 32 characters."
+    return None
+
+
+def validate_upload_vin(vin: str) -> str | None:
+    """Return an error message, or None when a file may be saved under this VIN.
+
+    Spaces are removed and letters are uppercased. The result must be exactly
+    17 letters and digits, excluding I, O, and Q. Search does not use this.
+    """
+    normalized = normalize_vin(vin)
+    if len(normalized) != FULL_VIN_LENGTH:
+        return "Enter the full 17-character VIN."
+    if not _UPLOAD_VIN_CHARS_RE.fullmatch(normalized):
+        return "Use letters and numbers only."
+    if _UPLOAD_VIN_FORBIDDEN_RE.search(normalized):
+        return "A VIN cannot contain the letters I, O, or Q."
     return None
 
 
@@ -177,10 +200,11 @@ def document_sort_key(document: VinDocument) -> tuple:
     )
 
 
-def clean_repair_order_number(value: str | None) -> str | None:
+def clean_repair_order_number(value: str | None) -> str:
+    """Collapse whitespace. A blank repair order number is rejected."""
     text = " ".join((value or "").split())
     if not text:
-        return None
+        raise VinDocumentError("Repair order number is required.")
     if len(text) > 64:
         raise VinDocumentError("Repair order number must be 64 characters or fewer.")
     return text
@@ -206,13 +230,18 @@ def prepare_new_document(
     uploaded_at: datetime | None = None,
     document_id: str | None = None,
 ) -> VinDocument:
-    """Validate an upload and build the metadata row. Does not store bytes."""
+    """Validate an upload and build the metadata row. Does not store bytes.
+
+    A partial VIN and a blank repair order number are refused here, so both
+    stores fail before they write a file.
+    """
     normalized = normalize_vin(vin)
-    error = validate_vin(normalized)
+    error = validate_upload_vin(normalized)
     if error:
         raise VinDocumentError(error)
     if not isinstance(repair_order_date, date):
         raise VinDocumentError("Repair order date is required.")
+    ro_number = clean_repair_order_number(repair_order_number)
     payload = bytes(data or b"")
     if not payload:
         raise VinDocumentError("That file is empty.")
@@ -229,7 +258,7 @@ def prepare_new_document(
         id=doc_id,
         vin=normalized,
         repair_order_date=repair_order_date,
-        repair_order_number=clean_repair_order_number(repair_order_number),
+        repair_order_number=ro_number,
         original_filename=original,
         content_type=content_type,
         storage_path=storage_object_path(normalized, doc_id, original),
@@ -284,6 +313,7 @@ class MemoryVinDocumentStore:
         repair_order_number: str | None = None,
         uploaded_at: datetime | None = None,
     ) -> VinDocument:
+        """Save one file, or refuse a partial VIN or a blank repair order number."""
         document = prepare_new_document(
             vin=vin,
             filename=filename,

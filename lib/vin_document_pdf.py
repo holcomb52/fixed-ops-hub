@@ -36,6 +36,7 @@ MAX_EXCEL_ROWS = 400
 MAX_EXCEL_COLS = 40
 EXCEL_COLS_PER_CHUNK = 8
 CELL_CHAR_LIMIT = 500
+PDF_PREVIEW_PAGE_LIMIT = 10
 
 _CELL_STYLE = ParagraphStyle(
     "VinCell",
@@ -101,6 +102,57 @@ def heic_to_jpeg(data: bytes) -> bytes:
     buffer = BytesIO()
     _rgb_frame(frames[0]).save(buffer, format="JPEG", quality=85)
     return buffer.getvalue()
+
+
+def pdf_preview_pages(data: bytes, limit: int = PDF_PREVIEW_PAGE_LIMIT) -> tuple[list[bytes], int]:
+    """Render the first PDF pages to PNG bytes.
+
+    Chrome blocks a PDF embedded from a data URL, so the page shows these
+    images instead of an iframe. ``limit`` caps how many pages are drawn.
+    The second value is the full page count.
+    """
+    if limit < 1:
+        raise PdfExportError("Preview page limit must be at least 1.")
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as exc:
+        raise PdfExportError(
+            "This PDF could not be previewed. Save file downloads the original."
+        ) from exc
+    try:
+        document = pdfium.PdfDocument(data)
+    except Exception as exc:
+        raise PdfExportError(
+            "This PDF could not be previewed. Save file downloads the original."
+        ) from exc
+    try:
+        total = len(document)
+        images: list[bytes] = []
+        for index in range(min(total, limit)):
+            page = document[index]
+            try:
+                width, height = page.get_size()
+                longest = max(width, height, 1)
+                scale = min(1.5, 1400 / longest)
+                bitmap = page.render(scale=scale)
+                try:
+                    image = bitmap.to_pil().convert("RGB")
+                    buffer = BytesIO()
+                    image.save(buffer, format="PNG")
+                    images.append(buffer.getvalue())
+                finally:
+                    bitmap.close()
+            finally:
+                page.close()
+        return images, total
+    except PdfExportError:
+        raise
+    except Exception as exc:
+        raise PdfExportError(
+            "This PDF could not be previewed. Save file downloads the original."
+        ) from exc
+    finally:
+        document.close()
 
 
 def _kind_for(item: ExportItem) -> str:

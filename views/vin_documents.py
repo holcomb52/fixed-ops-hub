@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 from datetime import date
+from html import escape
 from io import BytesIO
 
 import streamlit as st
@@ -11,13 +11,22 @@ from openpyxl import load_workbook
 
 from lib.page_ui import page_hero, section_title
 from lib.supabase_client import get_supabase
-from lib.vin_document_pdf import ExportItem, PdfExportError, export_selected_to_pdf, heic_to_jpeg
-from lib.vin_document_store import SupabaseVinDocumentStore
+from lib.vin_document_pdf import (
+    PDF_PREVIEW_PAGE_LIMIT,
+    ExportItem,
+    PdfExportError,
+    export_selected_to_pdf,
+    heic_to_jpeg,
+    pdf_preview_pages,
+)
+from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
 from lib.vin_documents import (
     VinDocument,
     VinDocumentError,
+    clean_repair_order_number,
     documents_for_export,
     resolve_vin_search,
+    validate_upload_vin,
     vin_documents_sql,
 )
 
@@ -181,7 +190,7 @@ def _render_folder(store: SupabaseVinDocumentStore, vin: str) -> None:
     st.markdown(
         section_title(
             "Add files",
-            "Every file in this upload uses the same repair order date. Upload a different repair order separately.",
+            "Every file in this upload uses the same repair order date and repair order number. Both are required. Upload a different repair order separately.",
         ),
         unsafe_allow_html=True,
     )
@@ -222,6 +231,7 @@ def _render_file(store: SupabaseVinDocumentStore, document: VinDocument) -> None
             mime=document.content_type or "application/octet-stream",
             key=f"vin_save_{document.id}",
         )
+        _open_in_new_tab(store, document)
         _preview(document, loaded["data"])
 
 
@@ -277,15 +287,29 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
             format="MM/DD/YYYY",
             help="Required. The file is kept until 24 months after this date, not the upload date.",
         )
-        repair_order_number = st.text_input("Repair order number (optional)")
+        repair_order_number = st.text_input(
+            "Repair order number",
+            help="Required. Files are not saved without it.",
+        )
         submitted = st.form_submit_button("Add files", type="primary")
     if not submitted:
         return
+    problems: list[str] = []
     if not uploads:
-        st.error("Choose at least one file.")
-        return
+        problems.append("Choose at least one file.")
     if repair_order_date is None:
-        st.error("Repair order date is required.")
+        problems.append("Repair order date is required.")
+    vin_error = validate_upload_vin(vin)
+    if vin_error:
+        problems.append(vin_error)
+    try:
+        cleaned_ro = clean_repair_order_number(repair_order_number)
+    except VinDocumentError as exc:
+        cleaned_ro = ""
+        problems.append(str(exc))
+    if problems:
+        for message in problems:
+            st.error(message)
         return
     saved = 0
     errors: list[str] = []
@@ -296,7 +320,7 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
                 filename=upload.name,
                 data=upload.getvalue(),
                 repair_order_date=repair_order_date,
-                repair_order_number=repair_order_number,
+                repair_order_number=cleaned_ro,
             )
             saved += 1
         except VinDocumentError as exc:
@@ -307,23 +331,39 @@ def _render_upload(store: SupabaseVinDocumentStore, vin: str) -> None:
     st.rerun()
 
 
-def _preview(document: VinDocument, data: bytes) -> None:
-    content_type = (document.content_type or "").lower()
-    if content_type == "application/pdf":
-        if len(data) > 8_000_000:
-            st.caption("This PDF is large. Use Save file to open it.")
-            return
-        encoded = base64.b64encode(data).decode("ascii")
-        st.markdown(
-            f'<iframe src="data:application/pdf;base64,{encoded}" width="100%" height="720" '
-            'style="border:1px solid #334155;border-radius:12px;"></iframe>',
-            unsafe_allow_html=True,
-        )
+def _open_in_new_tab(store: SupabaseVinDocumentStore, document: VinDocument) -> None:
+    """Link to the original file. A new tab is a normal navigation, not an embedded PDF."""
+    signer = getattr(store, "signed_download_url", None)
+    if signer is None:
         return
-    if content_type == "image/jpeg":
+    try:
+        url = signer(document.storage_path)
+    except Exception:
+        return
+    if not url:
+        return
+    safe_url = escape(str(url), quote=True)
+    st.markdown(
+        f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer">Open in new tab</a>',
+        unsafe_allow_html=True,
+    )
+    minutes = max(SIGNED_URL_SECONDS // 60, 1)
+    st.caption(f"This link expires in {minutes} minutes.")
+
+
+def _preview(document: VinDocument, data: bytes) -> None:
+    """Show a preview beside the download button. PDFs are page images, never an iframe."""
+    content_type = (document.content_type or "").lower()
+    name = (document.original_filename or "").lower()
+    if content_type == "application/pdf" or name.endswith(".pdf"):
+        _pdf_preview(document.id, data)
+        return
+    if content_type in {"image/jpeg", "image/jpg", "image/png"} or name.endswith(
+        (".jpg", ".jpeg", ".png")
+    ):
         st.image(data)
         return
-    if content_type == "image/heic":
+    if content_type in {"image/heic", "image/heif"} or name.endswith((".heic", ".heif")):
         try:
             st.image(heic_to_jpeg(data))
         except Exception:
@@ -334,8 +374,35 @@ def _preview(document: VinDocument, data: bytes) -> None:
             return
         st.caption("Preview is a JPEG conversion. Save file downloads the original HEIC.")
         return
-    if "spreadsheet" in content_type or "excel" in content_type:
+    if "spreadsheet" in content_type or "excel" in content_type or name.endswith(
+        (".xlsx", ".xlsm")
+    ):
         _excel_preview(data)
+
+
+def _pdf_preview(document_id: str, data: bytes) -> None:
+    key = f"vin_pdf_preview_{document_id}"
+    cached = st.session_state.get(key)
+    if not isinstance(cached, dict) or cached.get("size") != len(data):
+        try:
+            images, total = pdf_preview_pages(data, PDF_PREVIEW_PAGE_LIMIT)
+        except PdfExportError as exc:
+            cached = {"images": [], "note": str(exc), "size": len(data)}
+        else:
+            note = ""
+            if not images:
+                note = "This PDF has no pages to preview. Save file downloads the original."
+            elif total > len(images):
+                note = (
+                    f"Showing the first {len(images)} of {total} pages. "
+                    "Save file downloads the full PDF."
+                )
+            cached = {"images": images, "note": note, "size": len(data)}
+        st.session_state[key] = cached
+    for index, image in enumerate(cached["images"], start=1):
+        st.image(image, caption=f"Page {index}")
+    if cached["note"]:
+        st.caption(cached["note"])
 
 
 def _excel_preview(data: bytes) -> None:

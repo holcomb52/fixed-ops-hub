@@ -11,10 +11,13 @@ from lib.receptionist_payroll_calc import (
     CSI_BONUS_DEFAULT_NAMES,
     DEFAULT_DECLINED_APPOINTMENT_RATE,
     DEFAULT_WARRANTY_BONUS,
+    MISTY_CARVER_NAME,
+    MISTY_FLAT_ADDON_AMOUNT,
     SERENITY_SKINNER_NAME,
     TYPE_RECEPTIONIST,
     ReceptionistPayrollRow,
     ensure_receptionist_row_fields,
+    is_misty_carver,
 )
 
 ROSTER_PATH = Path(__file__).resolve().parent.parent / "data" / "receptionist_roster.json"
@@ -39,7 +42,12 @@ def clone_roster(roster: Dict[str, List[ReceptionistPayrollRow]]) -> Dict[str, L
 def default_roster() -> Dict[str, List[ReceptionistPayrollRow]]:
     return {
         TYPE_RECEPTIONIST: [
-            ReceptionistPayrollRow("Misty Carver", last_name="CARVER", taker_codes=["22CARVERM"]),
+            ReceptionistPayrollRow(
+                MISTY_CARVER_NAME,
+                last_name="CARVER",
+                taker_codes=["22CARVERM"],
+                flat_addon_amount=MISTY_FLAT_ADDON_AMOUNT,
+            ),
             ReceptionistPayrollRow("Jennifer Cleary", last_name="CLEARY", taker_codes=["22CLEARYJ"]),
             ReceptionistPayrollRow(
                 "Brandy Sistrunk",
@@ -110,6 +118,14 @@ def build_receptionist_full_name(name: str, last_name: str) -> str:
     return name
 
 
+def _flat_addon_amount_from_item(item: dict, name: str) -> float:
+    if "flat_addon_amount" in item:
+        return float(item.get("flat_addon_amount") or 0)
+    if is_misty_carver(name):
+        return MISTY_FLAT_ADDON_AMOUNT
+    return 0.0
+
+
 def _row_from_dict(item: dict) -> ReceptionistPayrollRow:
     name = item.get("name", "")
     has_csi_bonus = bool(item.get("has_csi_bonus", False))
@@ -137,6 +153,7 @@ def _row_from_dict(item: dict) -> ReceptionistPayrollRow:
             item.get("declined_appointment_rate", DEFAULT_DECLINED_APPOINTMENT_RATE)
             or DEFAULT_DECLINED_APPOINTMENT_RATE
         ),
+        flat_addon_amount=_flat_addon_amount_from_item(item, name),
     )
 
 
@@ -153,6 +170,7 @@ def _serialize_row(row: ReceptionistPayrollRow) -> dict:
         "has_recall_pulse_plan": row.has_recall_pulse_plan,
         "has_declined_services_plan": row.has_declined_services_plan,
         "declined_appointment_rate": row.declined_appointment_rate,
+        "flat_addon_amount": float(row.flat_addon_amount or 0),
     }
 
 
@@ -304,10 +322,25 @@ def ensure_declined_services_roster(roster: Dict[str, List[ReceptionistPayrollRo
     return changed
 
 
+def ensure_misty_flat_addon(roster: Dict[str, List[ReceptionistPayrollRow]]) -> bool:
+    """Backfill Misty Carver's $500 flat add-on on rosters that predate it."""
+    changed = False
+    for row in flatten_roster(roster):
+        if not is_misty_carver(row.name):
+            continue
+        before = float(getattr(row, "flat_addon_amount", 0) or 0)
+        ensure_receptionist_row_fields(row)
+        if float(row.flat_addon_amount or 0) != before:
+            changed = True
+    return changed
+
+
 def ensure_known_receptionists(roster: Dict[str, List[ReceptionistPayrollRow]]) -> bool:
     """Add/fix known receptionists (e.g. Megan Schneider) on existing cloud rosters."""
     changed = ensure_recall_pulse_roster(roster)
     if ensure_declined_services_roster(roster):
+        changed = True
+    if ensure_misty_flat_addon(roster):
         changed = True
     rows = roster.setdefault(TYPE_RECEPTIONIST, [])
     existing_codes = {

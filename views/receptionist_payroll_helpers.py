@@ -183,6 +183,11 @@ def _capture_store_entry(row: ReceptionistPayrollRow) -> dict:
         entry["stretch_bonus"] = st.session_state[stretch_key]
     elif "stretch_bonus" in saved:
         entry["stretch_bonus"] = saved["stretch_bonus"]
+    flat_key = rec_key(row.name, "flat_addon")
+    if flat_key in st.session_state:
+        entry["flat_addon"] = st.session_state[flat_key]
+    elif "flat_addon" in saved:
+        entry["flat_addon"] = saved["flat_addon"]
     csi_key = rec_key(row.name, "csi_tier")
     if csi_key in st.session_state:
         entry["csi_tier"] = st.session_state[csi_key]
@@ -308,6 +313,7 @@ def apply_receptionist_value_store():
         _hydrate(rec_key(row.name, "bonus_label"), saved.get("bonus_label", row.bonus_label or "Bonus"))
         _hydrate(rec_key(row.name, "warranty_bonus"), bool(saved.get("warranty_bonus", False)))
         _hydrate(rec_key(row.name, "stretch_bonus"), bool(saved.get("stretch_bonus", False)))
+        _hydrate(rec_key(row.name, "flat_addon"), bool(saved.get("flat_addon", False)))
         _hydrate(
             rec_key(row.name, "declined_appointments_set"),
             float(saved.get("declined_appointments_set", 0) or 0),
@@ -429,6 +435,7 @@ def capture_receptionist_values(rows: list[ReceptionistPayrollRow]) -> dict:
             "spiff": float(st.session_state.get(rec_key(row.name, "spiff"), row.spiff) or 0),
             "warranty_bonus": bool(st.session_state.get(rec_key(row.name, "warranty_bonus"), False)),
             "stretch_bonus": bool(st.session_state.get(rec_key(row.name, "stretch_bonus"), False)),
+            "flat_addon": _session_bool(row, "flat_addon", False),
             "declined_appointments_set": float(
                 st.session_state.get(rec_key(row.name, "declined_appointments_set"), 0) or 0
             ),
@@ -455,6 +462,9 @@ def _init_fields(row: ReceptionistPayrollRow, overrides: Optional[dict] = None):
     )
     st.session_state[rec_key(row.name, "stretch_bonus")] = bool(
         overrides.get("stretch_bonus", False)
+    )
+    st.session_state[rec_key(row.name, "flat_addon")] = bool(
+        overrides.get("flat_addon", False)
     )
     st.session_state[rec_key(row.name, "declined_appointments_set")] = float(
         overrides.get("declined_appointments_set", 0) or 0
@@ -611,6 +621,8 @@ def sync_receptionist(row: ReceptionistPayrollRow) -> ReceptionistPayrollRow:
         has_recall_pulse_plan=row.has_recall_pulse_plan,
         stretch_bonus_qualified=_session_bool(row, "stretch_bonus", row.stretch_bonus_qualified),
         stretch_bonus_amount=float(row.stretch_bonus_amount or 0),
+        flat_addon_amount=float(row.flat_addon_amount or 0),
+        flat_addon_qualified=_session_bool(row, "flat_addon", row.flat_addon_qualified),
         csi_tier=_session_text(row, "csi_tier", CSI_TIER_NONE),
         bonus_label=_session_text(row, "bonus_label", row.bonus_label or "Bonus"),
         spiff=_session_float(row, "spiff", row.spiff),

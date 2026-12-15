@@ -9,7 +9,8 @@
       ],
       "appointment_rate": 2.0,
       "has_warranty_bonus": false,
-      "warranty_bonus_amount": 100.0
+      "warranty_bonus_amount": 100.0,
+      "flat_addon_amount": 500.0
     },
     {
       "name": "Jennifer Cleary",

@@ -51,6 +51,8 @@ def serialize_receptionist_payroll_session(
             "notes": employee.notes,
             "warranty_bonus": employee.warranty_bonus_qualified,
             "stretch_bonus": employee.stretch_bonus_qualified,
+            "flat_addon": employee.flat_addon_qualified,
+            "flat_addon_pay": result.flat_addon_pay,
             "has_recall_pulse_plan": employee.has_recall_pulse_plan,
             "csi_tier": employee.csi_tier,
             "appointment_pay": result.appointment_pay,
@@ -101,6 +103,7 @@ def apply_receptionist_snapshot_to_session(
             "appointment_rate": float(emp.get("appointment_rate", 0) or 0),
             "warranty_bonus": bool(emp.get("warranty_bonus", False)),
             "stretch_bonus": bool(emp.get("stretch_bonus", False)),
+            "flat_addon": bool(emp.get("flat_addon", False)),
             "csi_tier": emp.get("csi_tier", "none"),
             "notes": str(emp.get("notes", "") or ""),
         }
@@ -116,6 +119,7 @@ def apply_receptionist_snapshot_to_session(
             "spiff": float(emp.get("spiff", 0) or 0),
             "warranty_bonus": bool(emp.get("warranty_bonus", False)),
             "stretch_bonus": bool(emp.get("stretch_bonus", False)),
+            "flat_addon": bool(emp.get("flat_addon", False)),
             "csi_tier": emp.get("csi_tier", "none"),
             "notes": str(emp.get("notes", "") or ""),
         }

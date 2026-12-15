@@ -26,6 +26,8 @@ CSI_TIER_KEYS = [CSI_TIER_NATIONAL, CSI_TIER_MID, CSI_TIER_NONE]
 CSI_BONUS_DEFAULT_NAMES = frozenset({"Brandy Sistrunk", SERENITY_SKINNER_NAME})
 BRANDY_SISTRUNK_NAME = "Brandy Sistrunk"
 DECLINED_SERVICES_DEFAULT_NAMES = frozenset({SERENITY_SKINNER_NAME})
+MISTY_CARVER_NAME = "Misty Carver"
+MISTY_FLAT_ADDON_AMOUNT = 500.0
 
 RECALL_PULSE_STRETCH_BONUS = 500.0
 RECALL_PULSE_TIERS = (
@@ -53,6 +55,16 @@ def recall_pulse_qualified_tier(appointments: float) -> tuple[str, float]:
 def recall_pulse_rate_for_appointments(appointments: float) -> float:
     _, rate = recall_pulse_qualified_tier(appointments)
     return rate
+
+
+def is_misty_carver(name: str) -> bool:
+    normalized = " ".join((name or "").split()).casefold()
+    return normalized == MISTY_CARVER_NAME.casefold()
+
+
+def flat_addon_checkbox_label(amount: float) -> str:
+    """Label for a per-person flat add-on, e.g. '$500.00 bonus'."""
+    return f"${float(amount or 0):,.2f} bonus"
 
 TYPE_RECEPTIONIST = "receptionist"
 TYPE_BONUS = "bonus"
@@ -84,6 +96,8 @@ class ReceptionistPayrollRow:
     has_recall_pulse_plan: bool = False
     stretch_bonus_qualified: bool = False
     stretch_bonus_amount: float = RECALL_PULSE_STRETCH_BONUS
+    flat_addon_amount: float = 0.0
+    flat_addon_qualified: bool = False
     bonus_amount: float = 0.0
     bonus_label: str = ""
     spiff: float = 0.0
@@ -99,6 +113,7 @@ class ReceptionistPayrollResult:
     csi_pay: float
     bonus_pay: float
     stretch_pay: float
+    flat_addon_pay: float
     spiff_pay: float
     total_pay: float
 
@@ -146,6 +161,12 @@ def ensure_receptionist_row_fields(row: ReceptionistPayrollRow) -> ReceptionistP
         row.declined_appointments_set = 0.0
     if not hasattr(row, "declined_appointment_rate"):
         row.declined_appointment_rate = DEFAULT_DECLINED_APPOINTMENT_RATE
+    if not hasattr(row, "flat_addon_amount"):
+        row.flat_addon_amount = 0.0
+    if not hasattr(row, "flat_addon_qualified"):
+        row.flat_addon_qualified = False
+    if is_misty_carver(row.name) and float(row.flat_addon_amount or 0) != MISTY_FLAT_ADDON_AMOUNT:
+        row.flat_addon_amount = MISTY_FLAT_ADDON_AMOUNT
     return row
 
 
@@ -182,6 +203,10 @@ def calculate_receptionist_payroll(row: ReceptionistPayrollRow) -> ReceptionistP
     stretch_pay = 0.0
     if row.has_recall_pulse_plan and row.stretch_bonus_qualified:
         stretch_pay = float(row.stretch_bonus_amount or RECALL_PULSE_STRETCH_BONUS)
+    flat_addon_pay = 0.0
+    addon_amount = max(float(row.flat_addon_amount or 0), 0.0)
+    if row.flat_addon_qualified and addon_amount:
+        flat_addon_pay = addon_amount
     spiff_pay = row.spiff
     total_pay = (
         appointment_pay
@@ -191,6 +216,7 @@ def calculate_receptionist_payroll(row: ReceptionistPayrollRow) -> ReceptionistP
         + csi_pay
         + bonus_pay
         + stretch_pay
+        + flat_addon_pay
         + spiff_pay
     )
 
@@ -202,6 +228,7 @@ def calculate_receptionist_payroll(row: ReceptionistPayrollRow) -> ReceptionistP
         csi_pay=csi_pay,
         bonus_pay=bonus_pay,
         stretch_pay=stretch_pay,
+        flat_addon_pay=flat_addon_pay,
         spiff_pay=spiff_pay,
         total_pay=total_pay,
     )

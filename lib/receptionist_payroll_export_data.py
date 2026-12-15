@@ -10,6 +10,7 @@ from lib.receptionist_payroll_calc import (
     TYPE_RECEPTIONIST,
     ReceptionistPayrollRow,
     ReceptionistPayrollResult,
+    flat_addon_checkbox_label,
 )
 
 
@@ -41,6 +42,14 @@ def build_receptionist_payroll_snapshot(
             "has_recall_pulse_plan": employee.has_recall_pulse_plan,
             "stretch_bonus_qualified": employee.stretch_bonus_qualified,
             "stretch_pay": result.stretch_pay,
+            "flat_addon_amount": employee.flat_addon_amount,
+            "flat_addon_qualified": employee.flat_addon_qualified,
+            "flat_addon_pay": result.flat_addon_pay,
+            "flat_addon_label": (
+                flat_addon_checkbox_label(employee.flat_addon_amount)
+                if employee.flat_addon_amount
+                else ""
+            ),
             "csi_pay": result.csi_pay,
             "csi_tier": employee.csi_tier,
             "bonus_amount": employee.bonus_amount,

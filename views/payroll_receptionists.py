@@ -12,6 +12,7 @@ from lib.receptionist_payroll_calc import (
     calculate_receptionist_payroll,
     describe_declined_services_pay,
     describe_recall_pulse_appointment_pay,
+    flat_addon_checkbox_label,
 )
 from lib.receptionist_payroll_export_data import build_receptionist_payroll_snapshot
 from lib.receptionist_payroll_parser import parse_cashiers_report
@@ -87,6 +88,8 @@ def _render_roster_manager():
                     st.caption("CSI bonus eligible · $1,000 / $500")
                 if row.has_recall_pulse_plan:
                     st.caption("RecallPulse tiered appt bonus · $500 stretch")
+                if float(row.flat_addon_amount or 0) > 0:
+                    st.caption(flat_addon_checkbox_label(row.flat_addon_amount))
             with c2:
                 codes = ", ".join(row.taker_codes) if row.taker_codes else "—"
                 if row.has_recall_pulse_plan:
@@ -240,6 +243,7 @@ def _summary_row(row, synced, result) -> dict:
         "Warranty": result.warranty_pay,
         "CSI": result.csi_pay,
         "SPIFF": result.spiff_pay,
+        "Bonus": result.flat_addon_pay,
         "Total Pay": result.total_pay,
     }
 
@@ -323,6 +327,15 @@ def _render_receptionist_section(row) -> None:
             help="Turn on when this receptionist earned the monthly extended warranty bonus.",
         )
 
+    if float(row.flat_addon_amount or 0) > 0:
+        st.checkbox(
+            flat_addon_checkbox_label(row.flat_addon_amount),
+            key=rec_key(row.name, "flat_addon"),
+            on_change=persist_receptionist_changes,
+            args=(row.name,),
+            help="Turn on to add this amount to this pay period's payroll total. Leave it off and pay stays the same.",
+        )
+
     st.number_input(
         "SPIFF ($)",
         min_value=0.0,
@@ -391,6 +404,12 @@ def _render_receptionist_section(row) -> None:
             "Pay": "CSI bonus",
             "Amount": result.csi_pay,
             "Detail": _csi_label(synced.csi_tier),
+        })
+    if float(row.flat_addon_amount or 0) > 0:
+        pay_rows.append({
+            "Pay": flat_addon_checkbox_label(row.flat_addon_amount),
+            "Amount": result.flat_addon_pay,
+            "Detail": "Checked" if synced.flat_addon_qualified else "Unchecked",
         })
     pay_rows.extend([
         {"Pay": "SPIFF", "Amount": result.spiff_pay, "Detail": ""},
@@ -524,6 +543,7 @@ def render():
             "Warranty": st.column_config.NumberColumn(format="$%.2f"),
             "CSI": st.column_config.NumberColumn(format="$%.2f"),
             "SPIFF": st.column_config.NumberColumn(format="$%.2f"),
+            "Bonus": st.column_config.NumberColumn(format="$%.2f"),
             "Total Pay": st.column_config.NumberColumn(format="$%.2f"),
         },
     )

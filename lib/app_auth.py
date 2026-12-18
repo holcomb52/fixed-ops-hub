@@ -17,6 +17,7 @@ ROLE_WARRANTY_ADMIN = "warranty_admin"
 ALL_PAGES = [
     "Home",
     "VIN Documents",
+    "Diagnostic Pods",
     "Payroll",
     "Flag Sheet",
     "Warranty",

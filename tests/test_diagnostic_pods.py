@@ -1,0 +1,679 @@
+"""Diagnostic pod assignments: roster-independent list, many techs per pod."""
+
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+from lib.app_auth import (
+    PARTS_MANAGER_PAGES,
+    ROLE_ADMIN,
+    ROLE_ADVISOR,
+    ROLE_PARTS_MANAGER,
+    ROLE_TECHNICIAN,
+    ROLE_WARRANTY_ADMIN,
+    VIN_ONLY_PAGES,
+    allowed_pages,
+    clamp_nav_page,
+)
+from lib.diagnostic_pod_store import (
+    ASSIGNMENTS_TABLE,
+    PODS_TABLE,
+    TECHS_TABLE,
+    DiagnosticPodStore,
+    cloud_warning,
+    diagnostic_pods_sql,
+    is_missing_table_error,
+    load_payroll_technician_names,
+    redact_cloud_error,
+)
+from lib.diagnostic_pods import (
+    BULK_LAYOUT_POD,
+    BULK_LAYOUT_TECH,
+    DiagnosticPodError,
+    PodBoard,
+    names_from_payroll_roster,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class PodBoardTests(unittest.TestCase):
+    def test_add_edit_and_delete_pods_and_techs(self):
+        board = PodBoard()
+        ada = board.add_tech("  Ada   Lovelace ")
+        self.assertEqual(ada.name, "Ada Lovelace")
+        pod = board.add_pod(
+            " WiTech 1 ",
+            serial_number=" wt-100 ",
+            notes="  bay 2  ",
+            status="spare",
+            tech_ids=[ada.id],
+        )
+        self.assertEqual(pod.name, "WiTech 1")
+        self.assertEqual(pod.serial_number, "wt-100")
+        self.assertEqual(pod.notes, "bay 2")
+        self.assertEqual(pod.status, "spare")
+        self.assertEqual([tech.name for tech in board.techs_for_pod(pod.id)], ["Ada Lovelace"])
+
+        board.update_pod(pod.id, name="WiTech One", serial_number="", notes="", status="in_service")
+        self.assertEqual(board.pods[pod.id].name, "WiTech One")
+        self.assertEqual(board.pods[pod.id].serial_number, "")
+        self.assertEqual(board.pods[pod.id].status, "in_service")
+
+        renamed = board.rename_tech(ada.id, "Ada L.")
+        self.assertEqual(renamed.name, "Ada L.")
+        self.assertEqual([tech.name for tech in board.techs_for_pod(pod.id)], ["Ada L."])
+
+        removed = board.delete_pod(pod.id)
+        self.assertEqual(removed.name, "WiTech One")
+        self.assertNotIn(pod.id, board.pods)
+        self.assertEqual(board.pods_for_tech(ada.id), [])
+
+        board.remove_tech(ada.id)
+        self.assertEqual(board.techs, {})
+
+    def test_rejects_blank_duplicate_and_invalid_fields(self):
+        board = PodBoard()
+        with self.assertRaises(DiagnosticPodError):
+            board.add_tech("   ")
+        ada = board.add_tech("Ada Lovelace")
+        with self.assertRaises(DiagnosticPodError):
+            board.add_tech("ada lovelace")
+        pod = board.add_pod("WiTech 1", serial_number="WT-1")
+        with self.assertRaises(DiagnosticPodError):
+            board.add_pod("witech 1")
+        with self.assertRaises(DiagnosticPodError):
+            board.add_pod("WiTech 2", serial_number="wt-1")
+        with self.assertRaises(DiagnosticPodError):
+            board.update_pod(pod.id, status="missing")
+        with self.assertRaises(DiagnosticPodError):
+            board.update_pod(pod.id, notes="x" * 2001)
+        with self.assertRaises(DiagnosticPodError):
+            board.add_pod("")
+        with self.assertRaises(DiagnosticPodError):
+            board.set_pod_techs(pod.id, ["not-a-tech"])
+        with self.assertRaises(DiagnosticPodError):
+            board.delete_pod("missing")
+        self.assertEqual(ada.name, "Ada Lovelace")
+        self.assertEqual(len(board.pods), 1)
+
+    def test_many_techs_per_pod_and_reassign_and_unassign(self):
+        board = PodBoard()
+        ada = board.add_tech("Ada Lovelace")
+        grace = board.add_tech("Grace Hopper")
+        alan = board.add_tech("Alan Turing")
+        first = board.add_pod("WiTech 1", tech_ids=[ada.id, grace.id])
+        second = board.add_pod("WiTech 2", tech_ids=[ada.id])
+
+        self.assertEqual([tech.name for tech in board.techs_for_pod(first.id)], ["Ada Lovelace", "Grace Hopper"])
+        self.assertEqual([pod.name for pod in board.pods_for_tech(ada.id)], ["WiTech 1", "WiTech 2"])
+        self.assertEqual(board.unassigned_pods(), [])
+
+        board.set_pod_techs(first.id, [grace.id, alan.id, grace.id])
+        self.assertEqual(
+            [tech.name for tech in board.techs_for_pod(first.id)],
+            ["Grace Hopper", "Alan Turing"],
+        )
+        self.assertEqual([pod.name for pod in board.pods_for_tech(ada.id)], ["WiTech 2"])
+
+        board.unassign_pod(first.id)
+        self.assertEqual(board.techs_for_pod(first.id), [])
+        self.assertEqual([pod.name for pod in board.unassigned_pods()], ["WiTech 1"])
+        self.assertEqual([pod.name for pod in board.pods_for_tech(grace.id)], [])
+
+        board.set_tech_pods(ada.id, [first.id, second.id])
+        self.assertEqual([pod.name for pod in board.pods_for_tech(ada.id)], ["WiTech 1", "WiTech 2"])
+        self.assertEqual([tech.name for tech in board.techs_for_pod(second.id)], ["Ada Lovelace"])
+        self.assertEqual(board.unassigned_pods(), [])
+
+        board.set_tech_pods(ada.id, [])
+        self.assertEqual(board.pods_for_tech(ada.id), [])
+        self.assertEqual([pod.name for pod in board.unassigned_pods()], ["WiTech 1", "WiTech 2"])
+
+    def test_removing_a_tech_keeps_the_other_people_on_the_pod(self):
+        board = PodBoard()
+        ada = board.add_tech("Ada Lovelace")
+        grace = board.add_tech("Grace Hopper")
+        pod = board.add_pod("WiTech 1", tech_ids=[ada.id, grace.id])
+        board.remove_tech(ada.id)
+        self.assertEqual([tech.name for tech in board.techs_for_pod(pod.id)], ["Grace Hopper"])
+        self.assertNotIn(ada.id, board.techs)
+
+    def test_search_by_pod_serial_and_tech(self):
+        board = PodBoard()
+        ada = board.add_tech("Ada Lovelace")
+        grace = board.add_tech("Grace Hopper")
+        first = board.add_pod("WiTech 1", serial_number="WT-100", notes="bay door", tech_ids=[ada.id, grace.id])
+        second = board.add_pod("Spare Pod", status="spare")
+
+        self.assertEqual([pod.name for pod in board.search_pods("witech")], ["WiTech 1"])
+        self.assertEqual([pod.name for pod in board.search_pods("wt-100")], ["WiTech 1"])
+        self.assertEqual([pod.name for pod in board.search_pods("grace")], ["WiTech 1"])
+        self.assertEqual([pod.name for pod in board.search_pods("spare")], ["Spare Pod"])
+        self.assertEqual([pod.name for pod in board.search_pods("bay")], ["WiTech 1"])
+        self.assertEqual(board.search_pods("nobody"), [])
+
+        by_pod, by_tech = board.overview("grace", "all")
+        self.assertEqual([row.pod.name for row in by_pod], ["WiTech 1"])
+        self.assertEqual(by_pod[0].tech_names, ["Ada Lovelace", "Grace Hopper"])
+        self.assertEqual(by_tech, [])
+
+        _pods, techs = board.overview("", "by_tech")
+        self.assertEqual([row.tech.name for row in techs], ["Ada Lovelace", "Grace Hopper"])
+        ada_row = next(row for row in techs if row.tech.name == "Ada Lovelace")
+        self.assertEqual(ada_row.pod_names, ["WiTech 1"])
+        grace_only, _unused = board.overview("hopper", "by_tech")
+        self.assertEqual(grace_only, [])
+        _pods, hopper = board.overview("hopper", "by_tech")
+        self.assertEqual([row.tech.name for row in hopper], ["Grace Hopper"])
+        self.assertEqual(hopper[0].pod_names, ["WiTech 1"])
+
+        unassigned, _techs = board.overview("", "unassigned")
+        self.assertEqual([row.pod.name for row in unassigned], ["Spare Pod"])
+        self.assertEqual(unassigned[0].tech_names, [])
+        self.assertEqual([pod.id for pod in board.search_pods("")], [second.id, first.id] if second.name < first.name else [first.id, second.id])
+
+    def test_bulk_pod_lines_assign_several_techs_and_skip_bad_lines(self):
+        board = PodBoard()
+        text = "\n".join(
+            [
+                "# comment",
+                "",
+                "Ada Lovelace",
+                "WiTech 1 | Ada Lovelace, Grace Hopper",
+                "WiTech 2 | WT-2044 | Alan Turing",
+                "Spare Pod |",
+                "Bad | " + ("x" * 130),
+            ]
+        )
+        result = board.apply_bulk(text, layout=BULK_LAYOUT_POD, replace_assignments=True)
+        self.assertIn("Ada Lovelace", result.techs_added)
+        self.assertIn("Grace Hopper", result.techs_added)
+        self.assertEqual(result.errors[0].startswith("Line "), True)
+        names = {
+            pod.name: [tech.name for tech in board.techs_for_pod(pod.id)]
+            for pod in board.pods_sorted()
+        }
+        self.assertEqual(names["WiTech 1"], ["Ada Lovelace", "Grace Hopper"])
+        self.assertEqual(names["WiTech 2"], ["Alan Turing"])
+        self.assertEqual(board.pod_by_name("WiTech 2").serial_number, "WT-2044")
+        self.assertEqual(names["Spare Pod"], [])
+
+        again = board.apply_bulk(
+            "WiTech 1 | Grace Hopper",
+            layout=BULK_LAYOUT_POD,
+            replace_assignments=True,
+        )
+        self.assertEqual(again.errors, [])
+        self.assertEqual(
+            [tech.name for tech in board.techs_for_pod(board.pod_by_name("WiTech 1").id)],
+            ["Grace Hopper"],
+        )
+        added = board.apply_bulk(
+            "WiTech 1 | Ada Lovelace",
+            layout=BULK_LAYOUT_POD,
+            replace_assignments=False,
+        )
+        self.assertEqual(added.errors, [])
+        self.assertEqual(
+            [tech.name for tech in board.techs_for_pod(board.pod_by_name("WiTech 1").id)],
+            ["Grace Hopper", "Ada Lovelace"],
+        )
+
+    def test_bulk_tech_lines_put_several_people_on_one_pod(self):
+        board = PodBoard()
+        text = "\n".join(
+            [
+                "Ada Lovelace | WiTech 1",
+                "Grace Hopper | WiTech 1 | WT-9",
+                "Alan Turing | WiTech 2",
+            ]
+        )
+        result = board.apply_bulk(text, layout=BULK_LAYOUT_TECH, replace_assignments=True)
+        self.assertEqual(result.errors, [])
+        first = board.pod_by_name("WiTech 1")
+        self.assertEqual(first.serial_number, "WT-9")
+        self.assertEqual(
+            [tech.name for tech in board.techs_for_pod(first.id)],
+            ["Ada Lovelace", "Grace Hopper"],
+        )
+        replaced = board.apply_bulk(
+            "Alan Turing | WiTech 1",
+            layout=BULK_LAYOUT_TECH,
+            replace_assignments=True,
+        )
+        self.assertEqual(replaced.errors, [])
+        self.assertEqual([tech.name for tech in board.techs_for_pod(first.id)], ["Alan Turing"])
+        self.assertEqual(
+            [tech.name for tech in board.techs_for_pod(board.pod_by_name("WiTech 2").id)],
+            ["Alan Turing"],
+        )
+
+    def test_round_trip_and_import_names_without_touching_payroll(self):
+        roster_path = ROOT / "data" / "tech_roster.json"
+        before = roster_path.read_bytes()
+        roster = json.loads(before)
+        names = names_from_payroll_roster(roster)
+        self.assertIn("Derrick Opp", names)
+        board = PodBoard()
+        added = board.import_tech_names(names)
+        self.assertEqual([tech.name for tech in added], names)
+        self.assertEqual(board.import_tech_names(["derrick opp", "New Tech"]), [board.tech_by_name("New Tech")])
+        self.assertEqual(roster_path.read_bytes(), before)
+
+        payload = board.to_dict()
+        restored = PodBoard.from_dict(payload)
+        self.assertEqual(
+            [tech.name for tech in restored.techs_sorted()],
+            [tech.name for tech in board.techs_sorted()],
+        )
+        pod = restored.add_pod("Pod A", tech_ids=[restored.tech_by_name("Derrick Opp").id])
+        again = PodBoard.from_dict(restored.to_dict())
+        self.assertEqual([tech.name for tech in again.techs_for_pod(pod.id)], ["Derrick Opp"])
+        self.assertEqual(roster_path.read_bytes(), before)
+
+
+class StoreTests(unittest.TestCase):
+    def test_local_json_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pods.json"
+            store = DiagnosticPodStore(path)
+            board = PodBoard()
+            ada = board.add_tech("Ada Lovelace")
+            grace = board.add_tech("Grace Hopper")
+            pod = board.add_pod("WiTech 1", serial_number="WT-1", notes="note", tech_ids=[ada.id, grace.id])
+            self.assertEqual(store.save(board), "")
+            loaded = DiagnosticPodStore(path).load()
+            self.assertEqual(loaded.source, "local")
+            self.assertEqual(loaded.warning, "")
+            self.assertEqual(
+                [tech.name for tech in loaded.board.techs_for_pod(pod.id)],
+                ["Ada Lovelace", "Grace Hopper"],
+            )
+            loaded.board.unassign_pod(pod.id)
+            store.save(loaded.board)
+            self.assertEqual(DiagnosticPodStore(path).load().board.techs_for_pod(pod.id), [])
+
+    def test_supabase_round_trip_reassign_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = _FakeClient()
+            path = Path(tmp) / "pods.json"
+            store = DiagnosticPodStore(path, client=client)
+            board = PodBoard()
+            ada = board.add_tech("Ada Lovelace")
+            grace = board.add_tech("Grace Hopper")
+            pod = board.add_pod("WiTech 1", serial_number="WT-1", tech_ids=[ada.id, grace.id])
+            other = board.add_pod("WiTech 2", tech_ids=[ada.id])
+            self.assertEqual(store.save(board), "")
+
+            remote = DiagnosticPodStore(Path(tmp) / "empty.json", client=client).load()
+            self.assertEqual(remote.source, "supabase")
+            self.assertEqual(
+                [tech.name for tech in remote.board.techs_for_pod(pod.id)],
+                ["Ada Lovelace", "Grace Hopper"],
+            )
+            self.assertEqual([pod.name for pod in remote.board.pods_for_tech(ada.id)], ["WiTech 1", "WiTech 2"])
+
+            remote.board.set_pod_techs(pod.id, [grace.id])
+            remote.board.delete_pod(other.id)
+            self.assertEqual(store.save(remote.board), "")
+            again = DiagnosticPodStore(Path(tmp) / "again.json", client=client).load().board
+            self.assertEqual([tech.name for tech in again.techs_for_pod(pod.id)], ["Grace Hopper"])
+            self.assertIsNone(again.pod_by_name("WiTech 2"))
+            self.assertEqual(again.pods_for_tech(ada.id), [])
+
+            again.remove_tech(again.tech_by_name("Grace Hopper").id)
+            store.save(again)
+            final = DiagnosticPodStore(Path(tmp) / "final.json", client=client).load().board
+            self.assertEqual(final.techs_for_pod(pod.id), [])
+            self.assertIsNone(final.tech_by_name("Grace Hopper"))
+            self.assertEqual(client.tables[PODS_TABLE][0]["serial_number"], "WT-1")
+            self.assertEqual(client.tables[ASSIGNMENTS_TABLE], [])
+
+    def test_missing_table_keeps_the_local_copy_and_explains_the_sql(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pods.json"
+            store = DiagnosticPodStore(path, client=_BrokenClient("PGRST205 Could not find the table public.diagnostic_pods"))
+            board = PodBoard()
+            board.add_pod("WiTech 1")
+            warning = store.save(board)
+            self.assertIn("diagnostic_pods.sql", warning)
+            self.assertIn("SQL Editor", warning)
+            loaded = store.load()
+            self.assertEqual(loaded.source, "local")
+            self.assertEqual([pod.name for pod in loaded.board.pods_sorted()], ["WiTech 1"])
+            self.assertIn("diagnostic_pods.sql", loaded.warning)
+            self.assertTrue(path.exists())
+
+    def test_permission_and_secret_errors_are_safe_to_show(self):
+        token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signaturevalue"
+        self.assertNotIn(token, redact_cloud_error(f"failed {token}"))
+        self.assertIn("[redacted]", redact_cloud_error(token))
+        warning = cloud_warning(RuntimeError(f"42501 permission denied {token}"))
+        self.assertIn("service role", warning)
+        self.assertNotIn(token, warning)
+        self.assertTrue(is_missing_table_error(RuntimeError("Could not find the table public.diagnostic_pods in the schema cache")))
+
+    def test_payroll_name_loader_reads_names_and_does_not_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tech_roster.json"
+            path.write_text(json.dumps({"Team": [{"name": "Ada Lovelace"}, {"name": "  "}]}))
+            before = path.read_text()
+            names = load_payroll_technician_names(path=path, remote_loader=lambda: None)
+            self.assertEqual(names, ["Ada Lovelace"])
+            self.assertEqual(path.read_text(), before)
+            remote = load_payroll_technician_names(
+                path=path,
+                remote_loader=lambda: {"Other": [{"name": "Grace Hopper"}]},
+            )
+            self.assertEqual(remote, ["Grace Hopper"])
+            self.assertEqual(path.read_text(), before)
+
+
+class SqlAndNavigationTests(unittest.TestCase):
+    def test_sql_is_idempotent_and_locks_down_anon(self):
+        sql = (ROOT / "supabase" / "diagnostic_pods.sql").read_text()
+        schema = (ROOT / "supabase" / "schema.sql").read_text()
+        enable = (ROOT / "supabase" / "enable_rls.sql").read_text()
+        required = [
+            "create table if not exists public.diagnostic_pods",
+            "create table if not exists public.diagnostic_pod_techs",
+            "create table if not exists public.diagnostic_pod_assignments",
+            "references public.diagnostic_pods (id) on delete cascade",
+            "references public.diagnostic_pod_techs (id) on delete cascade",
+            "primary key (pod_id, tech_id)",
+            "diagnostic_pod_assignments_tech_id_idx",
+            "diagnostic_pods_name_lower_idx",
+            "diagnostic_pods_serial_lower_idx",
+            "enable row level security",
+            "revoke all on table public.diagnostic_pods from anon, authenticated",
+            "revoke all on table public.diagnostic_pod_techs from anon, authenticated",
+            "revoke all on table public.diagnostic_pod_assignments from anon, authenticated",
+            "grant select, insert, update, delete on table public.diagnostic_pods to service_role",
+            "grant select, insert, update, delete on table public.diagnostic_pod_techs to service_role",
+            "grant select, insert, update, delete on table public.diagnostic_pod_assignments to service_role",
+        ]
+        for snippet in required:
+            self.assertIn(snippet, sql)
+            self.assertIn(snippet, schema)
+        self.assertNotIn("create policy", sql.lower())
+        self.assertNotIn("to anon", sql.lower())
+        self.assertNotIn("to authenticated", sql.lower())
+        self.assertEqual(diagnostic_pods_sql().strip(), sql.strip())
+        for table in ("diagnostic_pods", "diagnostic_pod_techs", "diagnostic_pod_assignments"):
+            self.assertIn(f"alter table if exists {table} enable row level security", enable)
+
+    def test_only_admin_navigation_includes_the_page(self):
+        self.assertIn("Diagnostic Pods", allowed_pages(ROLE_ADMIN))
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_ADMIN), "Diagnostic Pods")
+        for role in (ROLE_PARTS_MANAGER, ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_WARRANTY_ADMIN):
+            self.assertNotIn("Diagnostic Pods", allowed_pages(role))
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_TECHNICIAN), "VIN Documents")
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_ADVISOR), "VIN Documents")
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_WARRANTY_ADMIN), "VIN Documents")
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_PARTS_MANAGER), "Parts")
+        self.assertNotIn("Diagnostic Pods", PARTS_MANAGER_PAGES)
+        self.assertEqual(VIN_ONLY_PAGES, ["VIN Documents"])
+        app_src = (ROOT / "app.py").read_text()
+        self.assertIn('"Diagnostic Pods": diagnostic_pods.render', app_src)
+        self.assertIn('"Diagnostic Pods": "📡  Diagnostic Pods"', app_src)
+        self.assertIn("if not vin_only:", app_src)
+        view_src = (ROOT / "views" / "diagnostic_pods.py").read_text()
+        store_src = (ROOT / "lib" / "diagnostic_pod_store.py").read_text()
+        self.assertNotIn("save_roster(", view_src)
+        self.assertNotIn("load_roster(", view_src)
+        self.assertNotIn("save_roster(", store_src)
+
+    def test_widget_keys_are_unique(self):
+        src = (ROOT / "views" / "diagnostic_pods.py").read_text()
+        static = re.findall(r'key="(dp_[^"]+)"', src)
+        self.assertEqual(len(static), len(set(static)), static)
+        dynamic = re.findall(r'key=f"(dp_[^"]+)"', src)
+        prefixes = []
+        for key in dynamic:
+            self.assertIn("{", key)
+            prefixes.append(key.split("{", 1)[0])
+        self.assertEqual(len(prefixes), len(set(prefixes)), prefixes)
+        for key in static:
+            for prefix in prefixes:
+                self.assertFalse(key.startswith(prefix))
+        assigned = set(re.findall(r'st\.session_state\["(dp_[^"]+)"\]\s*=', src))
+        self.assertTrue(assigned <= {"dp_flash", "dp_confirm_delete_pod", "dp_confirm_remove_tech", "dp_reset_keys"})
+
+
+class _Result:
+    def __init__(self, data):
+        self.data = data
+
+
+class _FakeQuery:
+    def __init__(self, tables, name):
+        self.tables = tables
+        self.name = name
+        self.op = ""
+        self.payload = None
+        self.filters = []
+        self.on_conflict = "id"
+
+    def select(self, *_args, **_kwargs):
+        self.op = "select"
+        return self
+
+    def insert(self, payload):
+        self.op = "insert"
+        self.payload = payload
+        return self
+
+    def upsert(self, payload, on_conflict="id"):
+        self.op = "upsert"
+        self.payload = payload
+        self.on_conflict = on_conflict
+        return self
+
+    def delete(self):
+        self.op = "delete"
+        return self
+
+    def eq(self, key, value):
+        self.filters.append((key, value))
+        return self
+
+    def execute(self):
+        rows = self.tables.setdefault(self.name, [])
+        if self.op == "select":
+            return _Result([dict(row) for row in rows if self._matches(row)])
+        incoming = self.payload if isinstance(self.payload, list) else [self.payload]
+        if self.op == "insert":
+            for row in incoming:
+                rows.append(dict(row))
+            return _Result(incoming)
+        if self.op == "upsert":
+            keys = [part.strip() for part in self.on_conflict.split(",") if part.strip()]
+            for row in incoming:
+                found = next((existing for existing in rows if all(existing.get(key) == row.get(key) for key in keys)), None)
+                if found is None:
+                    rows.append(dict(row))
+                else:
+                    found.update(dict(row))
+            return _Result(incoming)
+        if self.op == "delete":
+            kept = []
+            for row in rows:
+                if not self._matches(row):
+                    kept.append(row)
+            self.tables[self.name] = kept
+            return _Result([])
+        raise AssertionError(self.op)
+
+    def _matches(self, row):
+        return all(row.get(key) == value for key, value in self.filters)
+
+
+class _FakeClient:
+    def __init__(self):
+        self.tables = {PODS_TABLE: [], TECHS_TABLE: [], ASSIGNMENTS_TABLE: []}
+
+    def table(self, name):
+        return _FakeQuery(self.tables, name)
+
+
+class _BrokenQuery:
+    def __init__(self, message):
+        self.message = message
+
+    def select(self, *_args, **_kwargs):
+        return self
+
+    def insert(self, *_args, **_kwargs):
+        return self
+
+    def upsert(self, *_args, **_kwargs):
+        return self
+
+    def delete(self):
+        return self
+
+    def eq(self, *_args, **_kwargs):
+        return self
+
+    def execute(self):
+        raise RuntimeError(self.message)
+
+
+class _BrokenClient:
+    def __init__(self, message):
+        self.message = message
+
+    def table(self, _name):
+        return _BrokenQuery(self.message)
+
+
+def _markdown(app) -> str:
+    parts = []
+    for group in ("markdown", "caption", "info", "success", "warning", "error", "text"):
+        for item in getattr(app, group, []):
+            parts.append(str(getattr(item, "value", "") or ""))
+    return "\n".join(parts)
+
+
+def _run_ui(timeout=90):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(ROOT / "tests" / "diagnostic_pods_ui_harness.py"), default_timeout=timeout)
+    app.run(timeout=timeout)
+    if len(app.exception):
+        detail = getattr(app.exception[0], "value", None) or app.exception[0]
+        raise AssertionError(detail)
+    return app
+
+
+class DiagnosticPodsUiTests(unittest.TestCase):
+    def setUp(self):
+        from tests.diagnostic_pods_ui_state import HARNESS
+
+        self.harness = HARNESS
+        self.tmp = tempfile.TemporaryDirectory()
+        self.harness.store = DiagnosticPodStore(Path(self.tmp.name) / "pods.json")
+        self.harness.payroll_names = []
+
+    def tearDown(self):
+        self.harness.store = None
+        self.harness.payroll_names = []
+        self.tmp.cleanup()
+
+    def test_page_renders_empty_and_can_add_assign_and_filter(self):
+        app = _run_ui()
+        text = _markdown(app)
+        self.assertIn("Diagnostic Pods", text)
+        self.assertIn("No diagnostic pods yet", text)
+        keys = [button.key for button in app.button]
+        self.assertEqual(len(keys), len(set(keys)))
+
+        app.text_input(key="dp_new_tech_name").set_value("Ada Lovelace")
+        app.button(key="dp_add_tech").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        app.text_input(key="dp_new_tech_name").set_value("Grace Hopper")
+        app.button(key="dp_add_tech").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+
+        app.text_input(key="dp_new_pod_name").set_value("WiTech 1")
+        app.text_input(key="dp_new_pod_serial").set_value("WT-100")
+        app.multiselect(key="dp_new_pod_techs").set_value(["Ada Lovelace", "Grace Hopper"])
+        app.button(key="dp_add_pod").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+
+        loaded = self.harness.store.load().board
+        pod = loaded.pod_by_name("WiTech 1")
+        self.assertIsNotNone(pod)
+        self.assertEqual(
+            [tech.name for tech in loaded.techs_for_pod(pod.id)],
+            ["Ada Lovelace", "Grace Hopper"],
+        )
+        self.assertIn("Ada Lovelace", _markdown(app))
+        self.assertIn("Grace Hopper", _markdown(app))
+        self.assertIn("WiTech 1", _markdown(app))
+
+        app.text_input(key="dp_overview_search").set_value("grace").run(timeout=90)
+        overview = _markdown(app)
+        self.assertIn("WiTech 1", overview)
+        app.radio(key="dp_overview_view").set_value("by_tech").run(timeout=90)
+        by_tech = _markdown(app)
+        self.assertIn("Grace Hopper", by_tech)
+        self.assertIn("WiTech 1", by_tech)
+
+    def test_reassign_unassign_bulk_and_roster_import(self):
+        board = PodBoard()
+        ada = board.add_tech("Ada Lovelace")
+        grace = board.add_tech("Grace Hopper")
+        pod = board.add_pod("WiTech 1", tech_ids=[ada.id, grace.id])
+        board.add_pod("Spare Pod", status="spare")
+        self.harness.store.save(board)
+        self.harness.payroll_names = ["Derrick Opp", "Ada Lovelace"]
+
+        app = _run_ui()
+        self.assertIn("Unassigned", _markdown(app))
+        self.assertIn("Spare Pod", _markdown(app))
+        app.text_input(key="dp_overview_search").set_value("spare").run(timeout=90)
+        filtered = "\n".join(
+            str(item.value)
+            for item in app.markdown
+            if "All pods" in str(item.value) or "Spare Pod" in str(item.value)
+        )
+        self.assertIn("Spare Pod", filtered)
+        self.assertNotIn("WiTech 1", filtered)
+
+        app.selectbox(key="dp_edit_pod").set_value(pod.id).run(timeout=90)
+        app.multiselect(key=f"dp_assign_techs_{pod.id}").set_value(["Grace Hopper"]).run(timeout=90)
+        app.button(key="dp_save_pod").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        saved = self.harness.store.load().board
+        self.assertEqual([tech.name for tech in saved.techs_for_pod(pod.id)], ["Grace Hopper"])
+
+        app.button(key="dp_unassign_pod").click().run(timeout=90)
+        self.assertEqual(self.harness.store.load().board.techs_for_pod(pod.id), [])
+
+        app.radio(key="dp_bulk_layout").set_value("tech").run(timeout=90)
+        app.text_area(key="dp_bulk_text").set_value("Ada Lovelace | WiTech 1\nGrace Hopper | WiTech 1")
+        app.button(key="dp_bulk_apply").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        restored = self.harness.store.load().board
+        self.assertEqual(
+            [tech.name for tech in restored.techs_for_pod(pod.id)],
+            ["Ada Lovelace", "Grace Hopper"],
+        )
+
+        app.button(key="dp_import_roster").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        names = [tech.name for tech in self.harness.store.load().board.techs_sorted()]
+        self.assertIn("Derrick Opp", names)
+        self.assertEqual(names.count("Ada Lovelace"), 1)
+        roster = ROOT / "data" / "tech_roster.json"
+        self.assertIn("Derrick Opp", roster.read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

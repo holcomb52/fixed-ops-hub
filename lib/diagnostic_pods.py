@@ -457,8 +457,8 @@ class PodBoard:
         return matched
 
     def overview(self, query: str, mode: str) -> tuple[List[PodOverviewRow], List[TechOverviewRow]]:
-        """Rows for the overview. mode is all, by_tech, by_advisor, or unassigned."""
-        chosen = mode if mode in ("all", "by_tech", "by_advisor", "unassigned") else "all"
+        """Rows for the overview. mode is all, assigned, by_tech, by_advisor, or unassigned."""
+        chosen = mode if mode in ("all", "assigned", "by_tech", "by_advisor", "unassigned") else "all"
         if chosen in ("by_tech", "by_advisor"):
             role = ROLE_TECHNICIAN if chosen == "by_tech" else ROLE_ADVISOR
             rows = [
@@ -467,7 +467,9 @@ class PodBoard:
             ]
             return [], rows
         pods = self.search_pods(query)
-        if chosen == "unassigned":
+        if chosen == "assigned":
+            pods = [pod for pod in pods if self.techs_for_pod(pod.id)]
+        elif chosen == "unassigned":
             pods = [pod for pod in pods if not self.techs_for_pod(pod.id)]
         return [
             PodOverviewRow(

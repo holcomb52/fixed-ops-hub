@@ -55,6 +55,7 @@ try:
     from views import (
         advisor_training,
         csi_bonus,
+        diagnostic_pods,
         eom_report,
         esc_bonus,
         flag_sheet,
@@ -94,6 +95,7 @@ if not require_login():
 ALL_PAGES = {
     "Home": home.render,
     "VIN Documents": vin_documents.render,
+    "Diagnostic Pods": diagnostic_pods.render,
     "Payroll": payroll.render,
     "Flag Sheet": flag_sheet.render,
     "Warranty": warranty.render,
@@ -111,6 +113,7 @@ ALL_PAGES = {
 NAV_LABELS = {
     "Home": "🏠  Home",
     "VIN Documents": "📁  VIN Documents",
+    "Diagnostic Pods": "📡  Diagnostic Pods",
     "Payroll": "💰  Payroll",
     "Flag Sheet": "📋  Flag Sheet",
     "Warranty": "🛡️  Warranty",

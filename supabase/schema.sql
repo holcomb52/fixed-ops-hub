@@ -426,3 +426,88 @@ revoke all on function purge_expired_vin_documents(date) from anon, authenticate
 alter table public.vin_documents add column if not exists document_type text not null default 'Misc Documents';
 do $$ begin if not exists (select 1 from pg_constraint where conname = 'vin_documents_document_type_check') then alter table public.vin_documents add constraint vin_documents_document_type_check check (document_type in ('Scan Report','Before Repair Scan Report','After Repair Scan Report','Vehicle Configuration Report','Before Repair Vehicle Configuration Report','After Repair Vehicle Configuration Report','Pictures','Misc Documents')); end if; end $$;
 update storage.buckets set file_size_limit = 209715200 where id = 'vin-documents';
+
+-- Diagnostic pods. Same statements as supabase/diagnostic_pods.sql.
+
+-- Diagnostic pods: which scan-tool pods the shop has, and which technicians have them.
+-- Run once in the Supabase SQL Editor. Safe to re-run.
+--
+-- The Streamlit app uses the service_role key, which bypasses row level
+-- security. anon and authenticated are not granted access. A pod can be
+-- assigned to more than one technician, and a technician can be on more
+-- than one pod.
+--
+-- Explicit grants are required so the Data API can see new tables. Grants
+-- decide whether a role can reach a table. Row level security decides which
+-- rows that role can see. service_role still needs the grant below.
+
+create table if not exists public.diagnostic_pods (
+    id uuid primary key default gen_random_uuid(),
+    name text not null,
+    serial_number text,
+    notes text not null default '',
+    status text not null default 'in_service',
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    constraint diagnostic_pods_name_present check (length(btrim(name)) > 0),
+    constraint diagnostic_pods_name_length check (char_length(name) <= 120),
+    constraint diagnostic_pods_serial_length check (
+        serial_number is null or char_length(serial_number) <= 120
+    ),
+    constraint diagnostic_pods_notes_length check (char_length(notes) <= 2000),
+    constraint diagnostic_pods_status_check check (
+        status in ('in_service', 'spare', 'repair', 'retired')
+    )
+);
+
+create unique index if not exists diagnostic_pods_name_lower_idx
+    on public.diagnostic_pods (lower(btrim(name)));
+
+create unique index if not exists diagnostic_pods_serial_lower_idx
+    on public.diagnostic_pods (lower(btrim(serial_number)))
+    where serial_number is not null and btrim(serial_number) <> '';
+
+create table if not exists public.diagnostic_pod_techs (
+    id uuid primary key default gen_random_uuid(),
+    name text not null,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    constraint diagnostic_pod_techs_name_present check (length(btrim(name)) > 0),
+    constraint diagnostic_pod_techs_name_length check (char_length(name) <= 120)
+);
+
+create unique index if not exists diagnostic_pod_techs_name_lower_idx
+    on public.diagnostic_pod_techs (lower(btrim(name)));
+
+create table if not exists public.diagnostic_pod_assignments (
+    pod_id uuid not null references public.diagnostic_pods (id) on delete cascade,
+    tech_id uuid not null references public.diagnostic_pod_techs (id) on delete cascade,
+    position integer not null default 0,
+    assigned_at timestamptz not null default now(),
+    primary key (pod_id, tech_id),
+    constraint diagnostic_pod_assignments_position_nonnegative check (position >= 0)
+);
+
+create index if not exists diagnostic_pod_assignments_tech_id_idx
+    on public.diagnostic_pod_assignments (tech_id);
+
+alter table public.diagnostic_pods enable row level security;
+alter table public.diagnostic_pod_techs enable row level security;
+alter table public.diagnostic_pod_assignments enable row level security;
+
+revoke all on table public.diagnostic_pods from anon, authenticated;
+revoke all on table public.diagnostic_pod_techs from anon, authenticated;
+revoke all on table public.diagnostic_pod_assignments from anon, authenticated;
+
+grant select, insert, update, delete on table public.diagnostic_pods to service_role;
+grant select, insert, update, delete on table public.diagnostic_pod_techs to service_role;
+grant select, insert, update, delete on table public.diagnostic_pod_assignments to service_role;
+
+comment on table public.diagnostic_pods is
+    'Shop diagnostic pods (scan tools). service_role only; no anon or authenticated policies.';
+
+comment on table public.diagnostic_pod_techs is
+    'Technicians who can hold a diagnostic pod. Separate from the payroll roster.';
+
+comment on table public.diagnostic_pod_assignments is
+    'Many-to-many: which technicians currently have each diagnostic pod.';

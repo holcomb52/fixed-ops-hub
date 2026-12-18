@@ -54,3 +54,4 @@ data/receptionist_payroll_archive/
 data/warranty_labor_archive/
 data/labor_rate_archive/
 data/*_archive/
+data/diagnostic_pods.json

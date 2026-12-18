@@ -429,13 +429,15 @@ update storage.buckets set file_size_limit = 209715200 where id = 'vin-documents
 
 -- Diagnostic pods. Same statements as supabase/diagnostic_pods.sql.
 
--- Diagnostic pods: which scan-tool pods the shop has, and which technicians have them.
+-- Diagnostic pods: which scan-tool pods the shop has, and which technicians
+-- and service advisors have them.
 -- Run once in the Supabase SQL Editor. Safe to re-run.
 --
 -- The Streamlit app uses the service_role key, which bypasses row level
 -- security. anon and authenticated are not granted access. A pod can be
--- assigned to more than one technician, and a technician can be on more
--- than one pod.
+-- assigned to more than one person, and a person can be on more than one pod.
+-- Service advisors live in diagnostic_pod_techs with role = 'advisor'.
+-- Existing rows stay technicians: role defaults to 'technician'.
 --
 -- Explicit grants are required so the Data API can see new tables. Grants
 -- decide whether a role can reach a table. Row level security decides which
@@ -470,11 +472,32 @@ create unique index if not exists diagnostic_pods_serial_lower_idx
 create table if not exists public.diagnostic_pod_techs (
     id uuid primary key default gen_random_uuid(),
     name text not null,
+    role text not null default 'technician',
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
     constraint diagnostic_pod_techs_name_present check (length(btrim(name)) > 0),
     constraint diagnostic_pod_techs_name_length check (char_length(name) <= 120)
 );
+
+-- Existing databases already have diagnostic_pod_techs without role.
+-- ADD COLUMN ... DEFAULT does not rewrite the existing rows; they read
+-- as technician. Safe to re-run.
+alter table public.diagnostic_pod_techs
+    add column if not exists role text not null default 'technician';
+
+do $$
+begin
+    if not exists (
+        select 1
+        from pg_constraint
+        where conname = 'diagnostic_pod_techs_role_check'
+          and conrelid = 'public.diagnostic_pod_techs'::regclass
+    ) then
+        alter table public.diagnostic_pod_techs
+            add constraint diagnostic_pod_techs_role_check
+            check (role in ('technician', 'advisor'));
+    end if;
+end $$;
 
 create unique index if not exists diagnostic_pod_techs_name_lower_idx
     on public.diagnostic_pod_techs (lower(btrim(name)));
@@ -507,7 +530,10 @@ comment on table public.diagnostic_pods is
     'Shop diagnostic pods (scan tools). service_role only; no anon or authenticated policies.';
 
 comment on table public.diagnostic_pod_techs is
-    'Technicians who can hold a diagnostic pod. Separate from the payroll roster.';
+    'Technicians and service advisors who can hold a diagnostic pod. Separate from the payroll roster. role is technician or advisor.';
+
+comment on column public.diagnostic_pod_techs.role is
+    'technician or advisor. Existing rows default to technician.';
 
 comment on table public.diagnostic_pod_assignments is
-    'Many-to-many: which technicians currently have each diagnostic pod.';
+    'Many-to-many: which technicians and service advisors currently have each diagnostic pod.';

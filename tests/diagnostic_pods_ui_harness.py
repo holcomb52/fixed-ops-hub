@@ -12,4 +12,8 @@ if str(ROOT) not in sys.path:
 from tests.diagnostic_pods_ui_state import HARNESS
 from views.diagnostic_pods import render
 
-render(store=HARNESS.store, payroll_names=HARNESS.payroll_names)
+render(
+    store=HARNESS.store,
+    payroll_names=HARNESS.payroll_names,
+    advisor_names=HARNESS.advisor_names,
+)

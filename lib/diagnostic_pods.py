@@ -26,6 +26,15 @@ STATUS_LABELS = {
     "retired": "Retired",
 }
 
+ROLE_TECHNICIAN = "technician"
+ROLE_ADVISOR = "advisor"
+PERSON_ROLES = (ROLE_TECHNICIAN, ROLE_ADVISOR)
+
+ROLE_LABELS = {
+    ROLE_TECHNICIAN: "Technician",
+    ROLE_ADVISOR: "Service advisor",
+}
+
 BULK_LAYOUT_POD = "pod"
 BULK_LAYOUT_TECH = "tech"
 BULK_LAYOUTS = (BULK_LAYOUT_POD, BULK_LAYOUT_TECH)
@@ -36,6 +45,21 @@ NOTES_LIMIT = 2000
 
 def status_label(status: str) -> str:
     return STATUS_LABELS.get(status, status or "In service")
+
+
+def role_label(role: str) -> str:
+    return ROLE_LABELS.get(role, ROLE_LABELS[ROLE_TECHNICIAN])
+
+
+def person_label(person: "DiagnosticTech") -> str:
+    return f"{person.name} ({role_label(person.role)})"
+
+
+def clean_role(value: object) -> str:
+    role = str(value or "").strip() or ROLE_TECHNICIAN
+    if role not in PERSON_ROLES:
+        raise DiagnosticPodError("Choose technician or service advisor.")
+    return role
 
 
 def clean_name(value: object, *, label: str = "Name") -> str:
@@ -119,6 +143,7 @@ class DiagnosticPod:
 class DiagnosticTech:
     id: str
     name: str
+    role: str = ROLE_TECHNICIAN
     created_at: str = ""
     updated_at: str = ""
 
@@ -139,6 +164,7 @@ class BulkApplyResult:
 class PodOverviewRow:
     pod: DiagnosticPod
     tech_names: List[str]
+    advisor_names: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -161,8 +187,17 @@ class PodBoard:
     def pods_sorted(self) -> List[DiagnosticPod]:
         return sorted(self.pods.values(), key=lambda pod: (pod.name.casefold(), pod.id))
 
+    def people_sorted(self, role: Optional[str] = None) -> List[DiagnosticTech]:
+        people = self.techs.values()
+        if role is not None:
+            people = [person for person in people if person.role == role]
+        return sorted(people, key=lambda person: (person.name.casefold(), person.id))
+
     def techs_sorted(self) -> List[DiagnosticTech]:
-        return sorted(self.techs.values(), key=lambda tech: (tech.name.casefold(), tech.id))
+        return self.people_sorted(ROLE_TECHNICIAN)
+
+    def advisors_sorted(self) -> List[DiagnosticTech]:
+        return self.people_sorted(ROLE_ADVISOR)
 
     def pod_by_name(self, name: str) -> Optional[DiagnosticPod]:
         key = " ".join(str(name or "").split()).casefold()
@@ -188,7 +223,10 @@ class PodBoard:
             tech = self.techs.get(tech_id)
             if tech is not None:
                 found.append(tech)
-        return found
+        return sorted(found, key=lambda person: (person.name.casefold(), person.id))
+
+    def people_for_pod(self, pod_id: str, role: str) -> List[DiagnosticTech]:
+        return [person for person in self.techs_for_pod(pod_id) if person.role == role]
 
     def pods_for_tech(self, tech_id: str) -> List[DiagnosticPod]:
         found: List[DiagnosticPod] = []
@@ -263,12 +301,25 @@ class PodBoard:
         self._assignments.pop(pod_id, None)
         return pod
 
-    def add_tech(self, name: str) -> DiagnosticTech:
-        clean = clean_name(name, label="Technician name")
-        if self.tech_by_name(clean) is not None:
+    def add_tech(self, name: str, role: str = ROLE_TECHNICIAN) -> DiagnosticTech:
+        chosen = clean_role(role)
+        label = "Service advisor name" if chosen == ROLE_ADVISOR else "Technician name"
+        clean = clean_name(name, label=label)
+        existing = self.tech_by_name(clean)
+        if existing is not None:
+            if existing.role != chosen:
+                raise DiagnosticPodError(
+                    f"{clean} is already on the {role_label(existing.role).lower()} list."
+                )
             raise DiagnosticPodError(f"{clean} is already on the list.")
         now = _now()
-        tech = DiagnosticTech(id=_new_id(), name=clean, created_at=now, updated_at=now)
+        tech = DiagnosticTech(
+            id=_new_id(),
+            name=clean,
+            role=chosen,
+            created_at=now,
+            updated_at=now,
+        )
         self.techs[tech.id] = tech
         return tech
 
@@ -291,14 +342,44 @@ class PodBoard:
         return tech
 
     def import_tech_names(self, names: Iterable[object]) -> List[DiagnosticTech]:
+        """Add technician names that are not already on this list."""
+        return self.import_people(names, role=ROLE_TECHNICIAN)
+
+    def import_people(self, names: Iterable[object], role: str = ROLE_TECHNICIAN) -> List[DiagnosticTech]:
         """Add names that are not already on this list. Existing names are left as-is."""
+        chosen = clean_role(role)
         added: List[DiagnosticTech] = []
         for raw in names:
             name = " ".join(str(raw or "").split())
             if not name or self.tech_by_name(name) is not None:
                 continue
-            added.append(self.add_tech(name))
+            added.append(self.add_tech(name, role=chosen))
         return added
+
+    def adopt_local_advisors(self, local: "PodBoard") -> "PodBoard":
+        """Keep service advisors that exist only on the local copy.
+
+        Supabase rows saved before the role column cannot store an advisor
+        without turning that person into a technician. Those advisors stay
+        in the local file and are put back after a cloud load.
+        """
+        for person in local.advisors_sorted():
+            if self.tech_by_name(person.name) is not None:
+                continue
+            self.techs[person.id] = DiagnosticTech(
+                id=person.id,
+                name=person.name,
+                role=ROLE_ADVISOR,
+                created_at=person.created_at,
+                updated_at=person.updated_at,
+            )
+            for pod in local.pods_for_tech(person.id):
+                if pod.id not in self.pods:
+                    continue
+                current = list(self._assignments.get(pod.id, []))
+                if person.id not in current:
+                    self._assignments[pod.id] = current + [person.id]
+        return self
 
     def set_pod_techs(self, pod_id: str, tech_ids: Sequence[str]) -> List[DiagnosticTech]:
         """Replace who has this pod. An empty list leaves the pod unassigned."""
@@ -310,7 +391,7 @@ class PodBoard:
             if not key or key in seen:
                 continue
             if key not in self.techs:
-                raise DiagnosticPodError("That technician is no longer on the list.")
+                raise DiagnosticPodError("That person is no longer on the list.")
             seen.add(key)
             ordered.append(key)
         self._assignments[pod_id] = ordered
@@ -361,9 +442,9 @@ class PodBoard:
                 matched.append(pod)
         return matched
 
-    def search_techs(self, query: str) -> List[DiagnosticTech]:
+    def search_techs(self, query: str, role: Optional[str] = None) -> List[DiagnosticTech]:
         needle = " ".join(str(query or "").split()).casefold()
-        techs = self.techs_sorted()
+        techs = self.people_sorted(role)
         if not needle:
             return techs
         matched = []
@@ -376,19 +457,24 @@ class PodBoard:
         return matched
 
     def overview(self, query: str, mode: str) -> tuple[List[PodOverviewRow], List[TechOverviewRow]]:
-        """Rows for the overview. mode is all, by_tech, or unassigned."""
-        chosen = mode if mode in ("all", "by_tech", "unassigned") else "all"
-        if chosen == "by_tech":
+        """Rows for the overview. mode is all, by_tech, by_advisor, or unassigned."""
+        chosen = mode if mode in ("all", "by_tech", "by_advisor", "unassigned") else "all"
+        if chosen in ("by_tech", "by_advisor"):
+            role = ROLE_TECHNICIAN if chosen == "by_tech" else ROLE_ADVISOR
             rows = [
-                TechOverviewRow(tech, [pod.name for pod in self.pods_for_tech(tech.id)])
-                for tech in self.search_techs(query)
+                TechOverviewRow(person, [pod.name for pod in self.pods_for_tech(person.id)])
+                for person in self.search_techs(query, role=role)
             ]
             return [], rows
         pods = self.search_pods(query)
         if chosen == "unassigned":
             pods = [pod for pod in pods if not self.techs_for_pod(pod.id)]
         return [
-            PodOverviewRow(pod, [tech.name for tech in self.techs_for_pod(pod.id)])
+            PodOverviewRow(
+                pod,
+                [person.name for person in self.people_for_pod(pod.id, ROLE_TECHNICIAN)],
+                [person.name for person in self.people_for_pod(pod.id, ROLE_ADVISOR)],
+            )
             for pod in pods
         ], []
 
@@ -465,6 +551,7 @@ class PodBoard:
                 {
                     "id": tech.id,
                     "name": tech.name,
+                    "role": tech.role,
                     "created_at": tech.created_at,
                     "updated_at": tech.updated_at,
                 }
@@ -537,6 +624,10 @@ class PodBoard:
     def _add_tech_from_bulk(self, name: str, result: BulkApplyResult) -> DiagnosticTech:
         existing = self.tech_by_name(name)
         if existing is not None:
+            if existing.role != ROLE_TECHNICIAN:
+                raise DiagnosticPodError(
+                    f"{existing.name} is a service advisor. Add pod assignments for them on the Service Advisors tab."
+                )
             return existing
         tech = self.add_tech(name)
         result.techs_added.append(tech.name)
@@ -655,9 +746,13 @@ def _tech_from_mapping(row: object) -> Optional[DiagnosticTech]:
     name = " ".join(str(row.get("name") or "").split())
     if not tech_id or not name:
         return None
+    role = str(row.get("role") or "").strip() or ROLE_TECHNICIAN
+    if role not in PERSON_ROLES:
+        role = ROLE_TECHNICIAN
     return DiagnosticTech(
         id=tech_id,
         name=name[:NAME_LIMIT],
+        role=role,
         created_at=_text(row.get("created_at")),
         updated_at=_text(row.get("updated_at")),
     )

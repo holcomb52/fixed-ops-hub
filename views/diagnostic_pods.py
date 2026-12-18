@@ -77,8 +77,12 @@ def render(
         with column:
             st.markdown(stat_card(label, value, accent, icon), unsafe_allow_html=True)
 
+    # Track the open tab. Without this, every rerun (including leaving a
+    # field or saving) snaps the page back to Overview.
     overview_tab, tech_tab, advisor_tab, pod_tab, bulk_tab = st.tabs(
-        ["Overview", "Technicians", "Service Advisors", "Pods", "Bulk entry"]
+        ["Overview", "Technicians", "Service Advisors", "Pods", "Bulk entry"],
+        key="dp_section",
+        on_change="rerun",
     )
     with overview_tab:
         _render_overview(board)

@@ -974,6 +974,31 @@ class DiagnosticPodsUiTests(unittest.TestCase):
         self.assertIn("Skipped", flash)
         self.assertIsNotNone(self.harness.store.load().board.pod_by_name("WiTech 2"))
 
+    def test_saving_keeps_the_open_tab(self):
+        app = _run_ui()
+        app.session_state["dp_section"] = "Technicians"
+        app.run(timeout=90)
+        self.assertEqual(app.session_state["dp_section"], "Technicians")
+        app.text_input(key="dp_new_tech_name").set_value("Dale Potts")
+        app.button(key="dp_add_tech").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(app.session_state["dp_section"], "Technicians")
+        self.assertEqual(app.text_input(key="dp_new_tech_name").value, "")
+
+        app.session_state["dp_section"] = "Pods"
+        app.run(timeout=90)
+        app.text_input(key="dp_new_pod_name").set_value("WiTech 1")
+        app.button(key="dp_add_pod").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(app.session_state["dp_section"], "Pods")
+        self.assertEqual(app.text_input(key="dp_new_pod_name").value, "")
+        self.assertIn("Added WiTech 1.", [item.value for item in app.success])
+
+        app.text_input(key="dp_new_pod_name").set_value("WiTech 1")
+        app.button(key="dp_add_pod").click().run(timeout=90)
+        self.assertEqual(app.session_state["dp_section"], "Pods")
+        self.assertEqual(app.text_input(key="dp_new_pod_name").value, "WiTech 1")
+
     def test_service_advisor_form_clears_and_people_stay_alphabetical(self):
         app = _run_ui()
         app.text_input(key="dp_new_tech_name").set_value("Zed Adams")

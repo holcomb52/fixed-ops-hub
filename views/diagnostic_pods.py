@@ -6,7 +6,9 @@ the parts manager do not: their page lists are unchanged.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import List, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
@@ -30,7 +32,8 @@ from lib.diagnostic_pods import (
     role_label,
     status_label,
 )
-from lib.page_ui import page_hero, section_title, stat_card
+from lib.diagnostic_pods_pdf import diagnostic_pods_pdf_filename, generate_diagnostic_pods_pdf
+from lib.page_ui import html_text, page_hero, section_title, stat_card
 
 
 def render(
@@ -64,18 +67,7 @@ def render(
     if loaded.source != "supabase":
         _show_sql(expanded=bool(loaded.warning))
 
-    assigned = len(board.pods) - len(board.unassigned_pods())
-    cards = [
-        ("Pods", str(len(board.pods)), "cyan", "📡"),
-        ("Technicians", str(len(board.techs_sorted())), "violet", "👤"),
-        ("Service advisors", str(len(board.advisors_sorted())), "orange", "🗂️"),
-        ("Assigned", str(assigned), "green", "●"),
-        ("Unassigned", str(len(board.unassigned_pods())), "amber", "○"),
-    ]
-    columns = st.columns(5)
-    for column, (label, value, accent, icon) in zip(columns, cards):
-        with column:
-            st.markdown(stat_card(label, value, accent, icon), unsafe_allow_html=True)
+    _render_stat_cards(board)
 
     # Track the open tab. Without this, every rerun (including leaving a
     # field or saving) snaps the page back to Overview.
@@ -225,10 +217,62 @@ def _markdown_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> st
 
 _OVERVIEW_LABELS = {
     "all": "All pods",
+    "assigned": "Assigned",
     "by_tech": "By technician",
     "by_advisor": "By service advisor",
     "unassigned": "Unassigned",
 }
+
+_STAT_CARDS = (
+    ("Pods", "cyan", "📡", "dp_card_pods", "Pods", None),
+    ("Technicians", "violet", "👤", "dp_card_techs", "Technicians", None),
+    ("Service advisors", "orange", "🗂️", "dp_card_advisors", "Service Advisors", None),
+    ("Assigned", "green", "●", "dp_card_assigned", "Overview", "assigned"),
+    ("Unassigned", "amber", "○", "dp_card_unassigned", "Overview", "unassigned"),
+)
+
+
+def _select_card(section: str, overview: Optional[str] = None) -> None:
+    """Switch tabs from a card click. Runs before widgets are created."""
+    st.session_state["dp_section"] = section
+    if overview is not None:
+        st.session_state["dp_overview_view"] = overview
+
+
+def _card_is_active(section: str, overview: Optional[str]) -> bool:
+    open_section = st.session_state.get("dp_section") or "Overview"
+    open_view = st.session_state.get("dp_overview_view") or "all"
+    if overview is not None:
+        return open_section == "Overview" and open_view == overview
+    return open_section == section
+
+
+def _render_stat_cards(board: PodBoard) -> None:
+    assigned = len(board.pods) - len(board.unassigned_pods())
+    values = {
+        "Pods": str(len(board.pods)),
+        "Technicians": str(len(board.techs_sorted())),
+        "Service advisors": str(len(board.advisors_sorted())),
+        "Assigned": str(assigned),
+        "Unassigned": str(len(board.unassigned_pods())),
+    }
+    columns = st.columns(5)
+    for column, (label, accent, icon, button_key, section, overview) in zip(columns, _STAT_CARDS):
+        active = " is-active" if _card_is_active(section, overview) else ""
+        card = stat_card(label, values[label], accent, icon)
+        with column:
+            st.markdown(
+                f'<div class="dp-stat-card-marker accent-{html_text(accent)}{active}">{card}</div>',
+                unsafe_allow_html=True,
+            )
+            st.button(
+                label,
+                key=button_key,
+                use_container_width=True,
+                help=f"Open {label}",
+                on_click=_select_card,
+                args=(section, overview),
+            )
 
 _PERSON_UI = {
     ROLE_TECHNICIAN: {
@@ -290,18 +334,55 @@ def _render_overview(board: PodBoard) -> None:
         ),
         unsafe_allow_html=True,
     )
+    exported_at = datetime.now(ZoneInfo("America/New_York"))
+    tech_export, advisor_export = st.columns(2)
+    with tech_export:
+        st.download_button(
+            "Export Technicians PDF",
+            data=generate_diagnostic_pods_pdf(board, ROLE_TECHNICIAN, generated_at=exported_at),
+            file_name=diagnostic_pods_pdf_filename(ROLE_TECHNICIAN, exported_at),
+            mime="application/pdf",
+            key="dp_export_techs_pdf",
+            use_container_width=True,
+            help="Technicians A to Z, with each pod name and serial.",
+        )
+    with advisor_export:
+        st.download_button(
+            "Export Service Advisors PDF",
+            data=generate_diagnostic_pods_pdf(board, ROLE_ADVISOR, generated_at=exported_at),
+            file_name=diagnostic_pods_pdf_filename(ROLE_ADVISOR, exported_at),
+            mime="application/pdf",
+            key="dp_export_advisors_pdf",
+            use_container_width=True,
+            help="Service advisors A to Z, with each pod name and serial.",
+        )
     query = st.text_input(
         "Search pods, technicians, or service advisors",
         key="dp_overview_search",
         placeholder="Pod name, serial, technician, or service advisor",
     )
-    mode = st.radio(
-        "Show",
-        options=["all", "by_tech", "by_advisor", "unassigned"],
-        format_func=lambda value: _OVERVIEW_LABELS[value],
-        horizontal=True,
-        key="dp_overview_view",
-    )
+    filter_col, clear_col = st.columns([4, 1])
+    with filter_col:
+        mode = st.radio(
+            "Show",
+            options=["all", "assigned", "by_tech", "by_advisor", "unassigned"],
+            format_func=lambda value: _OVERVIEW_LABELS[value],
+            horizontal=True,
+            key="dp_overview_view",
+        )
+    with clear_col:
+        if mode in ("assigned", "unassigned"):
+            st.button(
+                "Show all pods",
+                key="dp_clear_pod_filter",
+                use_container_width=True,
+                on_click=_select_card,
+                args=("Overview", "all"),
+            )
+    if mode == "assigned":
+        st.caption("Showing pods that have at least one technician or service advisor.")
+    elif mode == "unassigned":
+        st.caption("Showing pods with nobody assigned.")
     if board.is_empty():
         st.info(
             "No diagnostic pods yet. Add technicians or service advisors, then assign pods, "
@@ -351,7 +432,10 @@ def _render_overview(board: PodBoard) -> None:
             for row in pod_rows
         ],
     )
-    label = "Unassigned pods" if mode == "unassigned" else "All pods"
+    label = {
+        "unassigned": "Unassigned pods",
+        "assigned": "Assigned pods",
+    }.get(mode, "All pods")
     st.markdown(f"**{label}**\n\n" + table)
     noted = [row.pod for row in pod_rows if row.pod.notes]
     for pod in noted:

@@ -379,6 +379,65 @@ div[data-testid="stSidebar"] div[role="radiogroup"] label > div:first-child {
     box-shadow: 0 0 18px rgba(0, 212, 255, 0.18) !important;
 }
 
+/* Diagnostic Pods stat cards: the button covers the card so the click stays in the session. */
+[data-testid="column"]:has(.dp-stat-card-marker) {
+    position: relative;
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker) .dp-stat-card-marker {
+    pointer-events: none;
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker) [data-testid="stButton"] {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    margin: 0;
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker) [data-testid="stButton"] > button {
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 6.5rem !important;
+    opacity: 0 !important;
+    border: none !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    cursor: pointer !important;
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker):hover .stat-card,
+.dp-stat-card-marker.is-active .stat-card {
+    transform: translateY(-4px);
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker):hover .accent-cyan .stat-card,
+.dp-stat-card-marker.is-active.accent-cyan .stat-card {
+    box-shadow: 0 12px 40px rgba(0, 212, 255, 0.18);
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker):hover .accent-violet .stat-card,
+.dp-stat-card-marker.is-active.accent-violet .stat-card {
+    box-shadow: 0 12px 40px rgba(167, 139, 250, 0.18);
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker):hover .accent-orange .stat-card,
+.dp-stat-card-marker.is-active.accent-orange .stat-card {
+    box-shadow: 0 12px 40px rgba(255, 107, 53, 0.18);
+}
+
+[data-testid="column"]:has(.dp-stat-card-marker):hover .accent-green .stat-card,
+.dp-stat-card-marker.is-active.accent-green .stat-card {
+    box-shadow: 0 12px 40px rgba(52, 211, 153, 0.18);
+}
+
+.dp-stat-card-marker.is-active .stat-card {
+    border-color: rgba(255, 255, 255, 0.28);
+}
+
 /* Parts Returns / Stocking mode switcher */
 div[data-testid="stVerticalBlockBorderWrapper"]:has(.parts-mode-marker) {
     border: 2px solid rgba(255, 107, 53, 0.45) !important;

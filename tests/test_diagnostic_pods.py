@@ -6,7 +6,10 @@ import json
 import re
 import tempfile
 import unittest
+from datetime import datetime
+from io import BytesIO
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from lib.app_auth import (
     PARTS_MANAGER_PAGES,
@@ -33,6 +36,7 @@ from lib.diagnostic_pod_store import (
     load_payroll_technician_names,
     redact_cloud_error,
 )
+from lib.diagnostic_pods_pdf import diagnostic_pods_pdf_filename, generate_diagnostic_pods_pdf
 from lib.diagnostic_pods import (
     BULK_LAYOUT_POD,
     BULK_LAYOUT_TECH,
@@ -348,6 +352,57 @@ class PodBoardTests(unittest.TestCase):
         self.assertEqual([person.name for person in added], ["Nora Diaz"])
         self.assertEqual(board.tech_by_name("Mia Chen").role, ROLE_ADVISOR)
 
+    def test_role_pdfs_list_that_roles_people_and_pods(self):
+        from pypdf import PdfReader
+
+        board = PodBoard()
+        zed = board.add_tech("Zed Adams")
+        amy = board.add_tech("amy Baker")
+        mia = board.add_tech("Mia Chen", role=ROLE_ADVISOR)
+        nora = board.add_tech("Nora Diaz", role=ROLE_ADVISOR)
+        board.add_pod("WiTech 1", serial_number="WT-100", tech_ids=[zed.id, mia.id])
+        board.add_pod("WiTech 2", serial_number="WT-200", tech_ids=[zed.id])
+        when = datetime(2026, 12, 18, 20, 41, tzinfo=ZoneInfo("America/New_York"))
+
+        self.assertEqual(
+            diagnostic_pods_pdf_filename(ROLE_TECHNICIAN, when),
+            "diagnostic_pods_technicians_2026-12-18.pdf",
+        )
+        self.assertEqual(
+            diagnostic_pods_pdf_filename(ROLE_ADVISOR, when),
+            "diagnostic_pods_advisors_2026-12-18.pdf",
+        )
+
+        techs = generate_diagnostic_pods_pdf(board, ROLE_TECHNICIAN, generated_at=when)
+        advisors = generate_diagnostic_pods_pdf(board, ROLE_ADVISOR, generated_at=when)
+        self.assertTrue(techs.startswith(b"%PDF"))
+        self.assertTrue(advisors.startswith(b"%PDF"))
+        tech_text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(techs)).pages)
+        advisor_text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(advisors)).pages)
+
+        self.assertIn("Diagnostic Pods — Technicians", tech_text)
+        self.assertIn("December 18, 2026, 8:41 PM ET", tech_text)
+        self.assertIn("2 technicians", tech_text)
+        self.assertLess(tech_text.index("amy Baker"), tech_text.index("Zed Adams"))
+        self.assertIn("WiTech 1", tech_text)
+        self.assertIn("WT-100", tech_text)
+        self.assertIn("WiTech 2", tech_text)
+        self.assertIn("WT-200", tech_text)
+        self.assertIn("No pod assigned", tech_text)
+        self.assertNotIn("Mia Chen", tech_text)
+        self.assertNotIn("Nora Diaz", tech_text)
+
+        self.assertIn("Diagnostic Pods — Service Advisors", advisor_text)
+        self.assertIn("December 18, 2026, 8:41 PM ET", advisor_text)
+        self.assertIn("2 service advisors", advisor_text)
+        self.assertLess(advisor_text.index("Mia Chen"), advisor_text.index("Nora Diaz"))
+        self.assertIn("WiTech 1", advisor_text)
+        self.assertIn("WT-100", advisor_text)
+        self.assertIn("No pod assigned", advisor_text)
+        self.assertNotIn("amy Baker", advisor_text)
+        self.assertNotIn("Zed Adams", advisor_text)
+        self.assertNotIn("WiTech 2", advisor_text)
+
 
 class StoreTests(unittest.TestCase):
     def test_local_json_round_trip(self):
@@ -562,7 +617,17 @@ class SqlAndNavigationTests(unittest.TestCase):
             for prefix in prefixes:
                 self.assertFalse(key.startswith(prefix))
         assigned = set(re.findall(r'st\.session_state\["(dp_[^"]+)"\]\s*=', src))
-        self.assertTrue(assigned <= {"dp_flash", "dp_confirm_delete_pod", "dp_confirm_remove_tech", "dp_reset_keys"})
+        self.assertTrue(
+            assigned
+            <= {
+                "dp_flash",
+                "dp_confirm_delete_pod",
+                "dp_confirm_remove_tech",
+                "dp_reset_keys",
+                "dp_section",
+                "dp_overview_view",
+            }
+        )
 
 
 class _Result:
@@ -973,6 +1038,60 @@ class DiagnosticPodsUiTests(unittest.TestCase):
         flash = "\n".join(item.value for item in list(app.success) + list(app.warning))
         self.assertIn("Skipped", flash)
         self.assertIsNotNone(self.harness.store.load().board.pod_by_name("WiTech 2"))
+
+    def test_stat_cards_open_the_matching_tab_or_filter(self):
+        board = PodBoard()
+        ada = board.add_tech("Ada Lovelace")
+        mia = board.add_tech("Mia Chen", role=ROLE_ADVISOR)
+        held = board.add_pod("WiTech 1", serial_number="WT-100", tech_ids=[ada.id, mia.id])
+        board.add_pod("Spare Pod", serial_number="SP-1", status="spare")
+        self.harness.store.save(board)
+        app = _run_ui()
+        self.assertEqual(len(app.exception), 0)
+        labels = [button.label for button in app.download_button]
+        self.assertIn("Export Technicians PDF", labels)
+        self.assertIn("Export Service Advisors PDF", labels)
+
+        app.button(key="dp_card_techs").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(app.session_state["dp_section"], "Technicians")
+
+        app.button(key="dp_card_advisors").click().run(timeout=90)
+        self.assertEqual(app.session_state["dp_section"], "Service Advisors")
+
+        app.button(key="dp_card_pods").click().run(timeout=90)
+        self.assertEqual(app.session_state["dp_section"], "Pods")
+
+        app.button(key="dp_card_assigned").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(app.session_state["dp_section"], "Overview")
+        self.assertEqual(app.session_state["dp_overview_view"], "assigned")
+        assigned_text = _markdown(app)
+        assigned_table = next(item.value for item in app.markdown if "Assigned pods" in str(item.value))
+        self.assertIn("WiTech 1", assigned_table)
+        self.assertIn("Ada Lovelace", assigned_table)
+        self.assertIn("Mia Chen", assigned_table)
+        self.assertNotIn("Spare Pod", assigned_table)
+        self.assertIn("Showing pods that have at least one", assigned_text)
+
+        app.button(key="dp_card_unassigned").click().run(timeout=90)
+        self.assertEqual(app.session_state["dp_section"], "Overview")
+        self.assertEqual(app.session_state["dp_overview_view"], "unassigned")
+        unassigned_text = _markdown(app)
+        unassigned_table = next(item.value for item in app.markdown if str(item.value).startswith("**Unassigned pods**"))
+        self.assertIn("Spare Pod", unassigned_table)
+        self.assertNotIn("WiTech 1", unassigned_table)
+        self.assertIn("Showing pods with nobody assigned", unassigned_text)
+
+        app.button(key="dp_clear_pod_filter").click().run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(app.session_state["dp_section"], "Overview")
+        self.assertEqual(app.session_state["dp_overview_view"], "all")
+        cleared_table = next(item.value for item in app.markdown if str(item.value).startswith("**All pods**"))
+        self.assertIn("WiTech 1", cleared_table)
+        self.assertIn("Spare Pod", cleared_table)
+        self.assertNotIn("Showing pods with nobody assigned", _markdown(app))
+        self.assertEqual(held.name, "WiTech 1")
 
     def test_saving_keeps_the_open_tab(self):
         app = _run_ui()

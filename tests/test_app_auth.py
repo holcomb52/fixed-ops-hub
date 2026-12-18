@@ -84,7 +84,7 @@ class AppAuthTests(unittest.TestCase):
         self.assertEqual(TECHNICIAN_PAGES, ["VIN Documents"])
         self.assertEqual(default_page_for_role(ROLE_TECHNICIAN), "VIN Documents")
         self.assertEqual(clamp_nav_page("VIN Documents", ROLE_TECHNICIAN), "VIN Documents")
-        for blocked in ("Home", "Payroll", "Warranty Audit", "Parts", "Reports"):
+        for blocked in ("Home", "Payroll", "Warranty Audit", "Parts", "Reports", "Diagnostic Pods"):
             self.assertEqual(clamp_nav_page(blocked, ROLE_TECHNICIAN), "VIN Documents")
             self.assertNotIn(blocked, allowed_pages(ROLE_TECHNICIAN))
 
@@ -99,6 +99,7 @@ class AppAuthTests(unittest.TestCase):
             "Parts",
             "Reports",
             "VIN Documents",
+            "Diagnostic Pods",
         ):
             self.assertIn(name, admin_pages)
         self.assertEqual(clamp_nav_page("Warranty Audit", ROLE_ADMIN), "Warranty Audit")
@@ -107,6 +108,7 @@ class AppAuthTests(unittest.TestCase):
         self.assertIn("Reports", parts_pages)
         self.assertIn("VIN Documents", parts_pages)
         self.assertNotIn("Payroll", parts_pages)
+        self.assertNotIn("Diagnostic Pods", parts_pages)
 
     def test_shared_password_keeps_the_higher_role(self):
         role, _label = resolve_login(
@@ -164,12 +166,23 @@ class AppAuthTests(unittest.TestCase):
             self.assertEqual(allowed_pages(role), ["VIN Documents"])
             self.assertEqual(default_page_for_role(role), "VIN Documents")
             self.assertEqual(clamp_nav_page("VIN Documents", role), "VIN Documents")
-            for blocked in ("Home", "Payroll", "Warranty", "Warranty Audit", "Parts", "Reports"):
+            for blocked in (
+                "Home",
+                "Payroll",
+                "Warranty",
+                "Warranty Audit",
+                "Parts",
+                "Reports",
+                "Diagnostic Pods",
+            ):
                 self.assertEqual(clamp_nav_page(blocked, role), "VIN Documents")
                 self.assertNotIn(blocked, allowed_pages(role))
         self.assertFalse(is_vin_only_role(ROLE_ADMIN))
         self.assertFalse(is_vin_only_role(ROLE_PARTS_MANAGER))
         self.assertIn("Home", allowed_pages(ROLE_ADMIN))
+        self.assertIn("Diagnostic Pods", allowed_pages(ROLE_ADMIN))
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_ADMIN), "Diagnostic Pods")
+        self.assertEqual(clamp_nav_page("Diagnostic Pods", ROLE_PARTS_MANAGER), "Parts")
         self.assertEqual(default_page_for_role(ROLE_PARTS_MANAGER), "Parts")
 
     def test_shared_password_prefers_technician_over_the_new_roles(self):

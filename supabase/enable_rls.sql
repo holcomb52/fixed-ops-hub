@@ -20,6 +20,7 @@ alter table if exists warranty_manuals enable row level security;
 alter table if exists warranty_audit_runs enable row level security;
 alter table if exists warranty_claim_live_photos enable row level security;
 alter table if exists vin_documents enable row level security;
+alter table if exists vin_document_technicians enable row level security;
 alter table if exists diagnostic_pods enable row level security;
 alter table if exists diagnostic_pod_techs enable row level security;
 alter table if exists diagnostic_pod_assignments enable row level security;

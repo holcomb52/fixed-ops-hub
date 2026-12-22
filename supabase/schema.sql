@@ -455,6 +455,31 @@ create index if not exists vin_documents_technician_name_idx
 comment on column public.vin_documents.technician_name is
     'Technician selected on upload. Null for older files and for uploads that did not choose a technician.';
 
+-- Extra VIN Documents technician names. Same statements as
+-- supabase/vin_document_technicians.sql.
+create table if not exists public.vin_document_technicians (
+    id uuid primary key default gen_random_uuid(),
+    name text not null,
+    created_at timestamptz not null default now(),
+    constraint vin_document_technicians_name_present check (length(btrim(name)) > 0),
+    constraint vin_document_technicians_name_length check (char_length(name) <= 120),
+    constraint vin_document_technicians_name_collapsed check (
+        name = regexp_replace(btrim(name), '\s+', ' ', 'g')
+    )
+);
+
+create unique index if not exists vin_document_technicians_name_lower_idx
+    on public.vin_document_technicians (lower(name));
+
+alter table public.vin_document_technicians enable row level security;
+
+revoke all on table public.vin_document_technicians from anon, authenticated;
+
+grant select, insert on table public.vin_document_technicians to service_role;
+
+comment on table public.vin_document_technicians is
+    'Technician names added on the VIN Documents Admin tab. Separate from the payroll roster.';
+
 -- Diagnostic pods. Same statements as supabase/diagnostic_pods.sql.
 
 -- Diagnostic pods: which scan-tool pods the shop has, and which technicians

@@ -40,6 +40,9 @@ TYPE_SQL_FILE = (
 TECHNICIAN_SQL_FILE = (
     Path(__file__).resolve().parent.parent / "supabase" / "vin_documents_technician_name.sql"
 )
+TECHNICIAN_LIST_SQL_FILE = (
+    Path(__file__).resolve().parent.parent / "supabase" / "vin_document_technicians.sql"
+)
 TECHNICIAN_NAME_MAX = 120
 VIN_ADMIN_TAB_ROLES = frozenset({ROLE_ADMIN, ROLE_WARRANTY_ADMIN})
 DOCUMENT_TYPES: tuple[str, ...] = (
@@ -139,9 +142,25 @@ def vin_document_technician_sql() -> str:
     return ""
 
 
+def vin_document_technicians_sql() -> str:
+    if TECHNICIAN_LIST_SQL_FILE.exists():
+        return TECHNICIAN_LIST_SQL_FILE.read_text().strip()
+    return ""
+
+
 def can_view_vin_admin_tab(role: str) -> bool:
     """Admin tab is for the main admin and the warranty admin only."""
     return role in VIN_ADMIN_TAB_ROLES
+
+
+def can_add_vin_document_technician(role: str) -> bool:
+    """Only the main admin and the warranty admin can add a VIN Documents technician."""
+    return can_view_vin_admin_tab(role)
+
+
+def assert_can_add_vin_document_technician(role: str) -> None:
+    if not can_add_vin_document_technician(role):
+        raise VinDocumentError("Only an admin or the warranty admin can add a technician.")
 
 
 def alphabetical_technician_names(names: Iterable[str]) -> list[str]:
@@ -161,13 +180,38 @@ def alphabetical_technician_names(names: Iterable[str]) -> list[str]:
 def load_upload_technician_names() -> list[str]:
     """Technician names for the VIN Documents upload dropdown.
 
-    Uses the payroll technician roster, which is the shop technician list.
-    Diagnostic pod names are a separate scan-tool list and are not used here.
-    This only reads names. It does not write the roster.
+    Starts with the payroll technician roster, which is the shop technician
+    list, then adds names saved for VIN Documents only. Diagnostic pod names
+    are a separate scan-tool list and are not used here. This only reads
+    names. It does not write the payroll roster.
     """
     from lib.diagnostic_pod_store import load_payroll_technician_names
+    from lib.vin_document_technician_store import load_extra_vin_technician_names
 
-    return alphabetical_technician_names(load_payroll_technician_names())
+    return alphabetical_technician_names(
+        [*load_payroll_technician_names(), *load_extra_vin_technician_names()]
+    )
+
+
+def prepare_vin_document_technician_name(
+    value: str | None,
+    existing_names: Iterable[str],
+) -> str:
+    """Collapse spaces and reject a blank, long, or duplicate technician name.
+
+    Duplicates ignore case and extra spaces. The payroll roster and names
+    already added for VIN Documents both count as existing.
+    """
+    text = " ".join((value or "").split())
+    if not text:
+        raise VinDocumentError("Enter a technician name.")
+    if len(text) > TECHNICIAN_NAME_MAX:
+        raise VinDocumentError("Technician name must be 120 characters or fewer.")
+    key = text.casefold()
+    for name in alphabetical_technician_names(existing_names):
+        if name.casefold() == key:
+            raise VinDocumentError(f"{name} is already on the technician list.")
+    return text
 
 
 def clean_technician_name(

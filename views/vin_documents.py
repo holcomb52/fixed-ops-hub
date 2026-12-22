@@ -32,8 +32,10 @@ from lib.vin_document_pdf import (
 )
 from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
 from lib.vin_document_technician_store import (
-    MISSING_TABLE_MESSAGE,
+    MISSING_PODS_MESSAGE,
     SupabaseVinDocumentTechnicianStore,
+    diagnostic_pods_sql,
+    pods_roster_error_message,
 )
 from lib.vin_documents import (
     ALL_DOCUMENT_TYPES,
@@ -59,14 +61,13 @@ from lib.vin_documents import (
     repair_order_matches,
     validate_upload_vin,
     vin_document_technician_sql,
-    vin_document_technicians_sql,
     vin_document_type_sql,
     vin_documents_sql,
 )
 
 
 def get_vin_technician_store():
-    """Store for names added on the VIN Documents Admin tab."""
+    """Diagnostic Pods technician roster used by VIN Documents."""
     client = get_supabase()
     if client is None:
         return None
@@ -606,11 +607,15 @@ def _technician_upload_required() -> bool:
     return current_role() == ROLE_TECHNICIAN
 
 
-def _upload_technician_names() -> list[str]:
+def _upload_technician_names() -> list[str] | None:
+    """Dropdown names, or None after a clear error when the pods roster cannot be read."""
     try:
         return alphabetical_technician_names(load_upload_technician_names())
-    except Exception:
-        return []
+    except Exception as exc:
+        st.error(pods_roster_error_message(exc))
+        if _needs_pods_roster_setup(exc):
+            _show_pods_roster_sql()
+        return None
 
 
 def _render_upload_panel(store: SupabaseVinDocumentStore) -> None:
@@ -649,7 +654,12 @@ def store_records_technician_name(store: object) -> bool:
 
 def _render_upload(store: SupabaseVinDocumentStore) -> None:
     technician_required = _technician_upload_required()
-    technician_names = _upload_technician_names() if technician_required else []
+    technician_names: list[str] = []
+    if technician_required:
+        loaded_names = _upload_technician_names()
+        if loaded_names is None:
+            return
+        technician_names = loaded_names
     with st.form("vin_upload_form", clear_on_submit=True):
         vin = st.text_input(
             "VIN",
@@ -666,12 +676,11 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
                 placeholder="Choose your name",
                 key="vin_upload_technician",
                 help=(
-                    "Required. Names come from the technician roster and any technicians "
-                    "added on the Admin tab, listed A to Z."
+                    "Required. Names come from Diagnostic Pods technicians, listed A to Z."
                 ),
             )
             if not technician_names:
-                st.caption("No technician names are on the roster yet.")
+                st.caption("No Diagnostic Pods technicians are on the roster yet.")
         uploads = st.file_uploader(
             "Files or pictures",
             key="vin_upload_files",
@@ -823,14 +832,14 @@ def _render_admin(store: SupabaseVinDocumentStore) -> None:
 
 
 def _render_add_technician() -> None:
-    """Add a VIN Documents technician. Does not change the payroll roster."""
+    """Add a Diagnostic Pods technician. Does not change the payroll roster."""
     if not can_add_vin_document_technician(current_role()):
         return
     st.markdown(
         section_title(
             "Add technician",
-            "Adds a name to the VIN Documents upload dropdown. "
-            "This does not add the technician to payroll.",
+            "Adds a technician to the Diagnostic Pods roster and the VIN Documents "
+            "upload dropdown. This does not add the technician to payroll.",
         ),
         unsafe_allow_html=True,
     )
@@ -841,17 +850,27 @@ def _render_add_technician() -> None:
         table_ready = False
     else:
         try:
-            extra_names = list(tech_store.list_names())
+            tech_store.list_pod_technician_names()
+            extra_loader = getattr(tech_store, "list_extra_names", None)
+            if extra_loader is not None:
+                try:
+                    extra_names = list(extra_loader())
+                except Exception:
+                    extra_names = []
             ready = getattr(tech_store, "table_ready", None)
             table_ready = True if ready is None else bool(ready())
         except Exception as exc:
             table_ready = False
             st.error(_technician_list_message(exc))
+            if _needs_pods_roster_setup(exc):
+                _show_pods_roster_sql()
     if not table_ready:
-        st.warning(MISSING_TABLE_MESSAGE)
-        _show_technician_list_sql()
+        st.warning(MISSING_PODS_MESSAGE)
+        _show_pods_roster_sql()
     elif extra_names:
-        st.caption("Added for VIN Documents: " + ", ".join(extra_names))
+        st.caption(
+            "Also listing names previously added for VIN Documents: " + ", ".join(extra_names)
+        )
     if st.session_state.pop("vin_admin_tech_clear", False):
         st.session_state["vin_admin_new_tech_name"] = ""
     st.text_input(
@@ -863,10 +882,12 @@ def _render_add_technician() -> None:
     if st.button("Add technician", type="primary", key="vin_admin_add_tech_btn"):
         typed = str(st.session_state.get("vin_admin_new_tech_name") or "")
         if tech_store is None:
-            st.error(MISSING_TABLE_MESSAGE)
+            st.error(MISSING_PODS_MESSAGE)
             return
         try:
             existing = _upload_technician_names()
+            if existing is None:
+                return
             added = tech_store.add(
                 typed,
                 role=current_role(),
@@ -877,8 +898,8 @@ def _render_add_technician() -> None:
             return
         except Exception as exc:
             st.error(_technician_list_message(exc))
-            if _needs_technician_list_setup(exc):
-                _show_technician_list_sql()
+            if _needs_pods_roster_setup(exc):
+                _show_pods_roster_sql()
             return
         st.session_state["vin_admin_tech_clear"] = True
         st.session_state["vin_add_tech_flash"] = added
@@ -887,9 +908,11 @@ def _render_add_technician() -> None:
 
 
 def _technician_list_message(exc: BaseException) -> str:
+    if isinstance(exc, VinDocumentError):
+        return str(exc)
     text = str(exc or "").strip()
-    if _needs_technician_list_setup(exc):
-        return MISSING_TABLE_MESSAGE
+    if _needs_pods_roster_setup(exc):
+        return MISSING_PODS_MESSAGE
     if len(text) > 400:
         text = text[:400] + "…"
     return (
@@ -899,20 +922,27 @@ def _technician_list_message(exc: BaseException) -> str:
     )
 
 
-def _needs_technician_list_setup(exc: BaseException) -> bool:
+def _needs_pods_roster_setup(exc: BaseException) -> bool:
     text = str(exc or "").lower()
-    return "vin_document_technicians" in text or (
-        "pgrst205" in text and "technician" in text
+    return any(
+        token in text
+        for token in (
+            "diagnostic_pod_techs",
+            "diagnostic_pods",
+            "pgrst205",
+            "could not find the table",
+            "42p01",
+        )
     )
 
 
-def _show_technician_list_sql() -> None:
-    with st.expander("SQL to add the VIN Documents technician list"):
-        sql = vin_document_technicians_sql()
+def _show_pods_roster_sql() -> None:
+    with st.expander("SQL to set up Diagnostic Pods"):
+        sql = diagnostic_pods_sql()
         if sql:
             st.code(sql, language="sql")
         else:
-            st.write("supabase/vin_document_technicians.sql is missing from this install.")
+            st.write("supabase/diagnostic_pods.sql is missing from this install.")
 
 
 def _render_library(store: SupabaseVinDocumentStore) -> None:
@@ -1078,15 +1108,15 @@ def _show_sql() -> None:
         else:
             st.write("supabase/vin_documents_technician_name.sql is missing from this install.")
         st.markdown(
-            "**Technicians added for VIN Documents** (`supabase/vin_document_technicians.sql`). "
-            "The upload dropdown still lists the payroll roster if this has not been run. "
-            "Adding a technician from the Admin tab needs this table."
+            "**Diagnostic Pods technicians** (`supabase/diagnostic_pods.sql`). "
+            "The upload dropdown lists Diagnostic Pods technicians. "
+            "Adding a technician from the Admin tab saves that person on the same roster."
         )
-        extra_sql = vin_document_technicians_sql()
-        if extra_sql:
-            st.code(extra_sql, language="sql")
+        pods_sql = diagnostic_pods_sql()
+        if pods_sql:
+            st.code(pods_sql, language="sql")
         else:
-            st.write("supabase/vin_document_technicians.sql is missing from this install.")
+            st.write("supabase/diagnostic_pods.sql is missing from this install.")
         st.markdown("**VIN document vault** (`supabase/vin_documents.sql`)")
         sql = vin_documents_sql()
         if sql:

@@ -11,23 +11,26 @@ if str(ROOT) not in sys.path:
 
 import streamlit as st
 
-from lib.vin_documents import alphabetical_technician_names
+from lib.vin_documents import VinDocumentError
 from tests.vin_ui_state import HARNESS
 from views import vin_documents as view
 
 view.get_supabase = lambda: object()
 view.SupabaseVinDocumentStore = lambda _client: HARNESS.store
 view.get_vin_technician_store = lambda: HARNESS.extra_technician_store
-view.load_upload_technician_names = lambda: alphabetical_technician_names(
-    [
-        *HARNESS.technician_names,
-        *(
-            HARNESS.extra_technician_store.list_names()
-            if HARNESS.extra_technician_store is not None
-            else []
-        ),
-    ]
-)
+
+
+def _load_upload_technician_names():
+    store = HARNESS.extra_technician_store
+    if store is None:
+        raise VinDocumentError(
+            "VIN Documents cannot load the Diagnostic Pods technician list. "
+            "Open the SQL Editor, run supabase/diagnostic_pods.sql, then refresh this page."
+        )
+    return store.list_names()
+
+
+view.load_upload_technician_names = _load_upload_technician_names
 st.session_state["fixed_ops_role"] = HARNESS.role
 st.session_state["vin_documents_retention_checked"] = True
 if HARNESS.open_folder and "vin_open_vin" not in st.session_state:

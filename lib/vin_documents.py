@@ -180,16 +180,19 @@ def alphabetical_technician_names(names: Iterable[str]) -> list[str]:
 def load_upload_technician_names() -> list[str]:
     """Technician names for the VIN Documents upload dropdown.
 
-    Starts with the payroll technician roster, which is the shop technician
-    list, then adds names saved for VIN Documents only. Diagnostic pod names
-    are a separate scan-tool list and are not used here. This only reads
-    names. It does not write the payroll roster.
+    Reads Diagnostic Pods technicians (``diagnostic_pod_techs`` rows with
+    role technician), then adds leftover names from
+    ``vin_document_technicians`` so a name already saved there does not
+    disappear. Advisors are left out. Payroll is not read or written.
+    Raises VinDocumentError when the pods roster cannot be read.
     """
-    from lib.diagnostic_pod_store import load_payroll_technician_names
-    from lib.vin_document_technician_store import load_extra_vin_technician_names
+    from lib.vin_document_technician_store import (
+        load_diagnostic_pod_technician_names,
+        load_extra_vin_technician_names,
+    )
 
     return alphabetical_technician_names(
-        [*load_payroll_technician_names(), *load_extra_vin_technician_names()]
+        [*load_diagnostic_pod_technician_names(), *load_extra_vin_technician_names()]
     )
 
 
@@ -199,8 +202,8 @@ def prepare_vin_document_technician_name(
 ) -> str:
     """Collapse spaces and reject a blank, long, or duplicate technician name.
 
-    Duplicates ignore case and extra spaces. The payroll roster and names
-    already added for VIN Documents both count as existing.
+    Duplicates ignore case and extra spaces. Diagnostic Pods technicians
+    and leftover VIN Documents names both count as existing.
     """
     text = " ".join((value or "").split())
     if not text:

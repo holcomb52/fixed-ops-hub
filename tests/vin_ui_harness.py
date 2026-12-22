@@ -16,6 +16,7 @@ from views import vin_documents as view
 
 view.get_supabase = lambda: object()
 view.SupabaseVinDocumentStore = lambda _client: HARNESS.store
+view.load_upload_technician_names = lambda: list(HARNESS.technician_names)
 st.session_state["fixed_ops_role"] = HARNESS.role
 st.session_state["vin_documents_retention_checked"] = True
 if HARNESS.open_folder and "vin_open_vin" not in st.session_state:

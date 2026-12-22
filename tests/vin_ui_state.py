@@ -10,6 +10,7 @@ class _Harness:
         self.vin = ""
         self.open_folder = False
         self.ro_filter = ""
+        self.technician_names = ["Carson Linker", "Derrick Opp", "Olan Halcomb"]
 
 
 HARNESS = _Harness()

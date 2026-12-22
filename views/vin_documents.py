@@ -31,12 +31,17 @@ from lib.vin_document_pdf import (
     pdf_preview_pages,
 )
 from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
+from lib.vin_document_technician_store import (
+    MISSING_TABLE_MESSAGE,
+    SupabaseVinDocumentTechnicianStore,
+)
 from lib.vin_documents import (
     ALL_DOCUMENT_TYPES,
     DOCUMENT_TYPES,
     INLINE_DOWNLOAD_BYTES,
     VinDocument,
     VinDocumentError,
+    can_add_vin_document_technician,
     can_view_vin_admin_tab,
     clean_document_type,
     clean_repair_order_number,
@@ -54,9 +59,18 @@ from lib.vin_documents import (
     repair_order_matches,
     validate_upload_vin,
     vin_document_technician_sql,
+    vin_document_technicians_sql,
     vin_document_type_sql,
     vin_documents_sql,
 )
+
+
+def get_vin_technician_store():
+    """Store for names added on the VIN Documents Admin tab."""
+    client = get_supabase()
+    if client is None:
+        return None
+    return SupabaseVinDocumentTechnicianStore(client)
 
 
 def render() -> None:
@@ -114,6 +128,9 @@ def _show_flashes() -> None:
     deleted_name = st.session_state.pop("vin_delete_flash", None)
     if deleted_name:
         st.success(f"Deleted {deleted_name}.")
+    added_tech = st.session_state.pop("vin_add_tech_flash", None)
+    if added_tech:
+        st.success(f"Added {added_tech}.")
 
 
 def _render_search(store: SupabaseVinDocumentStore) -> None:
@@ -646,7 +663,10 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
                 index=None,
                 placeholder="Choose your name",
                 key="vin_upload_technician",
-                help="Required. Names come from the technician roster and are listed A to Z.",
+                help=(
+                    "Required. Names come from the technician roster and any technicians "
+                    "added on the Admin tab, listed A to Z."
+                ),
             )
             if not technician_names:
                 st.caption("No technician names are on the roster yet.")
@@ -743,6 +763,7 @@ def _render_admin(store: SupabaseVinDocumentStore) -> None:
     """Who uploaded which VIN Documents file. Admin and warranty admin only."""
     if not can_view_vin_admin_tab(current_role()):
         return
+    _render_add_technician()
     st.markdown(
         section_title(
             "Admin",
@@ -797,6 +818,98 @@ def _render_admin(store: SupabaseVinDocumentStore) -> None:
         for document in shown
     ]
     st.dataframe(rows, hide_index=True, width="stretch")
+
+
+def _render_add_technician() -> None:
+    """Add a VIN Documents technician. Does not change the payroll roster."""
+    if not can_add_vin_document_technician(current_role()):
+        return
+    st.markdown(
+        section_title(
+            "Add technician",
+            "Adds a name to the VIN Documents upload dropdown. "
+            "This does not add the technician to payroll.",
+        ),
+        unsafe_allow_html=True,
+    )
+    tech_store = get_vin_technician_store()
+    extra_names: list[str] = []
+    table_ready = True
+    if tech_store is None:
+        table_ready = False
+    else:
+        try:
+            extra_names = list(tech_store.list_names())
+            ready = getattr(tech_store, "table_ready", None)
+            table_ready = True if ready is None else bool(ready())
+        except Exception as exc:
+            table_ready = False
+            st.error(_technician_list_message(exc))
+    if not table_ready:
+        st.warning(MISSING_TABLE_MESSAGE)
+        _show_technician_list_sql()
+    elif extra_names:
+        st.caption("Added for VIN Documents: " + ", ".join(extra_names))
+    if st.session_state.pop("vin_admin_tech_clear", False):
+        st.session_state["vin_admin_new_tech_name"] = ""
+    st.text_input(
+        "Technician name",
+        key="vin_admin_new_tech_name",
+        placeholder="First and last name",
+        help="Required. Extra spaces are removed. Names already on the list are refused.",
+    )
+    if st.button("Add technician", type="primary", key="vin_admin_add_tech_btn"):
+        typed = str(st.session_state.get("vin_admin_new_tech_name") or "")
+        if tech_store is None:
+            st.error(MISSING_TABLE_MESSAGE)
+            return
+        try:
+            existing = _upload_technician_names()
+            added = tech_store.add(
+                typed,
+                role=current_role(),
+                existing_names=existing,
+            )
+        except VinDocumentError as exc:
+            st.error(str(exc))
+            return
+        except Exception as exc:
+            st.error(_technician_list_message(exc))
+            if _needs_technician_list_setup(exc):
+                _show_technician_list_sql()
+            return
+        st.session_state["vin_admin_tech_clear"] = True
+        st.session_state["vin_add_tech_flash"] = added
+        st.rerun()
+
+
+def _technician_list_message(exc: BaseException) -> str:
+    text = str(exc or "").strip()
+    if _needs_technician_list_setup(exc):
+        return MISSING_TABLE_MESSAGE
+    if len(text) > 400:
+        text = text[:400] + "…"
+    return (
+        f"Could not save the technician name. {text}"
+        if text
+        else "Could not save the technician name."
+    )
+
+
+def _needs_technician_list_setup(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    return "vin_document_technicians" in text or (
+        "pgrst205" in text and "technician" in text
+    )
+
+
+def _show_technician_list_sql() -> None:
+    with st.expander("SQL to add the VIN Documents technician list"):
+        sql = vin_document_technicians_sql()
+        if sql:
+            st.code(sql, language="sql")
+        else:
+            st.write("supabase/vin_document_technicians.sql is missing from this install.")
 
 
 def _render_library(store: SupabaseVinDocumentStore) -> None:
@@ -961,6 +1074,16 @@ def _show_sql() -> None:
             st.code(technician_sql, language="sql")
         else:
             st.write("supabase/vin_documents_technician_name.sql is missing from this install.")
+        st.markdown(
+            "**Technicians added for VIN Documents** (`supabase/vin_document_technicians.sql`). "
+            "The upload dropdown still lists the payroll roster if this has not been run. "
+            "Adding a technician from the Admin tab needs this table."
+        )
+        extra_sql = vin_document_technicians_sql()
+        if extra_sql:
+            st.code(extra_sql, language="sql")
+        else:
+            st.write("supabase/vin_document_technicians.sql is missing from this install.")
         st.markdown("**VIN document vault** (`supabase/vin_documents.sql`)")
         sql = vin_documents_sql()
         if sql:

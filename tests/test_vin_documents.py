@@ -1806,6 +1806,7 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         self.assertEqual(len(app.exception), 0)
         self.assertIn("Added Bea Nguyen.", _ui_text(app))
         self.assertEqual(app.text_input(key="vin_admin_new_tech_name").value, "")
+        self.assertIn("Add technician", [button.label for button in app.button])
         self.assertEqual(self.harness.extra_technician_store.list_names(), ["Bea Nguyen"])
         self.assertIn("Added for VIN Documents: Bea Nguyen", _ui_text(app))
 

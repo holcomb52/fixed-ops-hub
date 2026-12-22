@@ -103,7 +103,9 @@ def render() -> None:
     show_admin = can_view_vin_admin_tab(current_role())
     if show_admin:
         tab_labels.append("Admin")
-    tabs = st.tabs(tab_labels)
+    open_tab = st.session_state.pop("vin_docs_open_tab", None)
+    tab_kwargs = {"default": open_tab} if open_tab in tab_labels else {}
+    tabs = st.tabs(tab_labels, **tab_kwargs)
     with tabs[0]:
         _render_search(store)
     with tabs[1]:
@@ -880,6 +882,7 @@ def _render_add_technician() -> None:
             return
         st.session_state["vin_admin_tech_clear"] = True
         st.session_state["vin_add_tech_flash"] = added
+        st.session_state["vin_docs_open_tab"] = "Admin"
         st.rerun()
 
 

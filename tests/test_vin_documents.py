@@ -47,6 +47,9 @@ from lib.vin_documents import (
     MemoryVinDocumentStore,
     VinDocumentError,
     add_months,
+    alphabetical_technician_names,
+    can_view_vin_admin_tab,
+    clean_technician_name,
     document_to_row,
     documents_for_export,
     documents_matching_repair_order,
@@ -194,6 +197,7 @@ class VinFolderTests(unittest.TestCase):
         self.assertTrue(row["storage_path"].startswith(VIN_A + "/"))
         self.assertNotIn("user_id", row)
         self.assertNotIn("uploaded_by", row)
+        self.assertIsNone(row["technician_name"])
         with self.assertRaises(VinDocumentError) as missing_date:
             prepare_new_document(
                 vin=VIN_A,
@@ -538,6 +542,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(client.sink["path"], document.storage_path)
         self.assertEqual(client.sink["options"]["content-type"], "application/pdf")
         self.assertNotIn("uploaded_by", row)
+        self.assertIsNone(row["technician_name"])
 
         failing = _UploadClient(fail_insert=True)
         with self.assertRaises(RuntimeError):
@@ -880,6 +885,15 @@ class SqlSetupTests(unittest.TestCase):
         self.assertIn("repair_order_number", index_sql)
         self.assertNotIn("vin_documents_repair_order_number_idx", standalone)
         self.assertNotIn(index_sql.strip(), schema)
+        technician_sql = (ROOT / "supabase" / "vin_documents_technician_name.sql").read_text()
+        self.assertIn("add column if not exists technician_name text", technician_sql)
+        self.assertIn("vin_documents_technician_name_length", technician_sql)
+        self.assertIn("add column if not exists technician_name text", schema)
+        self.assertIn("vin_documents_technician_name_idx", schema)
+        self.assertNotIn("technician_name", standalone)
+        self.assertIn("Choose your name", view)
+        self.assertIn("can_view_vin_admin_tab", view)
+        self.assertIn('tab_labels.append("Admin")', view)
 
 
 class _UiStore(MemoryVinDocumentStore):
@@ -1348,6 +1362,8 @@ class VinFolderUiTests(unittest.TestCase):
         self.harness.role = ROLE_ADVISOR
         app = _run_vin_ui()
         self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library"])
+        self.assertNotIn("Admin", [tab.label for tab in app.tabs])
+        self.assertNotIn("Technician", [box.label for box in app.selectbox])
         self.assertNotIn("Delete", [button.label for button in app.button])
         self.assertIn("There is no delete button.", _ui_text(app))
         self.assertIn("Signed in as", (Path(__file__).resolve().parent.parent / "app.py").read_text())
@@ -1399,6 +1415,203 @@ class VinFolderUiTests(unittest.TestCase):
         )
         self.assertIn(f"Added 2 file(s) to {VIN_B}.", _ui_text(app))
         self.assertIn("left.png", _ui_text(app))
+        self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library", "Admin"])
+        self.assertTrue(all(item.technician_name is None for item in saved))
+
+
+class TechnicianUploadTests(unittest.TestCase):
+    def test_roster_names_are_unique_and_sorted_a_to_z(self):
+        names = alphabetical_technician_names(
+            ["Olan Halcomb", " carson linker ", "Derrick Opp", "Carson Linker", "", None]
+        )
+        self.assertEqual(names, ["carson linker", "Derrick Opp", "Olan Halcomb"])
+        self.assertEqual(
+            alphabetical_technician_names(["Zoe", "amy", "Bob"]),
+            ["amy", "Bob", "Zoe"],
+        )
+
+    def test_admin_tab_is_only_for_admin_and_warranty_admin(self):
+        self.assertTrue(can_view_vin_admin_tab(ROLE_ADMIN))
+        self.assertTrue(can_view_vin_admin_tab(ROLE_WARRANTY_ADMIN))
+        for role in (ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_PARTS_MANAGER, "", "Admin"):
+            with self.subTest(role=role):
+                self.assertFalse(can_view_vin_admin_tab(role))
+
+    def test_technician_name_is_stored_and_unknown_names_are_refused(self):
+        self.assertEqual(
+            clean_technician_name("  Derrick   Opp  ", required=True, allowed=["Derrick Opp"]),
+            "Derrick Opp",
+        )
+        with self.assertRaises(VinDocumentError) as missing:
+            clean_technician_name("", required=True, allowed=["Derrick Opp"])
+        self.assertEqual(str(missing.exception), "Choose your name from the technician list.")
+        with self.assertRaises(VinDocumentError) as unknown:
+            clean_technician_name("Not A Tech", required=True, allowed=["Derrick Opp"])
+        self.assertEqual(str(unknown.exception), "Choose your name from the technician list.")
+        self.assertIsNone(clean_technician_name(None))
+
+        store = MemoryVinDocumentStore()
+        saved = store.upload(
+            vin=VIN_A,
+            filename="scan.pdf",
+            data=_pdf("SCAN"),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="580317",
+            document_type="Scan Report",
+            technician_name="Derrick Opp",
+        )
+        self.assertEqual(saved.technician_name, "Derrick Opp")
+        self.assertEqual(document_to_row(saved)["technician_name"], "Derrick Opp")
+        loaded = row_to_document(document_to_row(saved))
+        self.assertEqual(loaded.technician_name, "Derrick Opp")
+        legacy = row_to_document(
+            {
+                "id": "old-row",
+                "vin": VIN_A,
+                "repair_order_date": "2026-03-02",
+                "repair_order_number": "580317",
+                "original_filename": "old.pdf",
+                "content_type": "application/pdf",
+                "storage_path": f"{VIN_A}/old-row/old.pdf",
+                "byte_size": 4,
+                "uploaded_at": "2026-03-02T00:00:00+00:00",
+            }
+        )
+        self.assertIsNone(legacy.technician_name)
+
+        client = _UploadClient()
+        remote = SupabaseVinDocumentStore(client).upload(
+            vin=VIN_A,
+            filename="scan.pdf",
+            data=_pdf("SCAN"),
+            repair_order_date=date(2026, 4, 2),
+            repair_order_number="RO-9",
+            document_type="Scan Report",
+            technician_name="Olan Halcomb",
+        )
+        self.assertEqual(remote.technician_name, "Olan Halcomb")
+        self.assertEqual(client.sink["row"]["technician_name"], "Olan Halcomb")
+
+    def test_upload_still_saves_when_technician_column_is_missing(self):
+        client = _MissingTechnicianColumnClient()
+        document = SupabaseVinDocumentStore(client).upload(
+            vin=VIN_A,
+            filename="scan.pdf",
+            data=_pdf("SCAN"),
+            repair_order_date=date(2026, 4, 2),
+            repair_order_number="RO-9",
+            document_type="Scan Report",
+            technician_name="Derrick Opp",
+        )
+        self.assertEqual(document.original_filename, "scan.pdf")
+        self.assertEqual(client.sink["path"], document.storage_path)
+        self.assertNotIn("technician_name", client.sink["row"])
+        listed = SupabaseVinDocumentStore(client)
+        rows = listed.list_all()
+        self.assertFalse(listed.technician_column_ready())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].original_filename, "scan.pdf")
+        self.assertIsNone(rows[0].technician_name)
+
+
+class TechnicianUploadUiTests(unittest.TestCase):
+    def setUp(self):
+        import views.vin_documents as view
+
+        from tests.vin_ui_state import HARNESS
+
+        self.view = view
+        self._get_supabase = view.get_supabase
+        self._store_cls = view.SupabaseVinDocumentStore
+        self._load_names = view.load_upload_technician_names
+        self.harness = HARNESS
+        self.store = _UiStore()
+        self.saved = self.store.upload(
+            vin=VIN_A,
+            filename="alpha-scan.pdf",
+            data=_pdf("ALPHA"),
+            repair_order_date=date(2026, 3, 2),
+            repair_order_number="580317",
+            document_type="Scan Report",
+            technician_name="Olan Halcomb",
+        )
+        HARNESS.store = self.store
+        HARNESS.role = ROLE_TECHNICIAN
+        HARNESS.vin = VIN_A
+        HARNESS.open_folder = False
+        HARNESS.ro_filter = ""
+        HARNESS.technician_names = ["Olan Halcomb", "Carson Linker", "Derrick Opp"]
+
+    def tearDown(self):
+        self.view.get_supabase = self._get_supabase
+        self.view.SupabaseVinDocumentStore = self._store_cls
+        self.view.load_upload_technician_names = self._load_names
+        self.harness.store = None
+        self.harness.open_folder = False
+        self.harness.ro_filter = ""
+        self.harness.technician_names = ["Carson Linker", "Derrick Opp", "Olan Halcomb"]
+
+    def test_technician_dropdown_is_alphabetical_and_required(self):
+        app = _run_vin_ui()
+        self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library"])
+        dropdown = app.selectbox(key="vin_upload_technician")
+        self.assertEqual(dropdown.label, "Technician")
+        self.assertEqual(list(dropdown.options), ["Carson Linker", "Derrick Opp", "Olan Halcomb"])
+        self.assertIsNone(dropdown.value)
+
+        app.file_uploader[0].set_value([("scan.pdf", _pdf("SCAN"), "application/pdf")])
+        app.text_input(key="vin_upload_vin").set_value(VIN_B)
+        app.selectbox(key="vin_upload_document_type").set_value("Scan Report")
+        app.date_input(key="vin_upload_ro_date").set_value(date(2026, 4, 2))
+        app.text_input(key="vin_upload_ro_number").set_value("580500")
+        submit = next(button for button in app.form_submit_button if button.label == "Add files")
+        submit.click().run(timeout=90)
+        self.assertEqual(self.store.list_for_vin(VIN_B), [])
+        self.assertIn("Choose your name from the technician list.", _ui_text(app))
+
+        app.selectbox(key="vin_upload_technician").set_value("Derrick Opp")
+        app.file_uploader[0].set_value([("scan.pdf", _pdf("SCAN"), "application/pdf")])
+        app.text_input(key="vin_upload_vin").set_value(VIN_B)
+        app.selectbox(key="vin_upload_document_type").set_value("Scan Report")
+        app.date_input(key="vin_upload_ro_date").set_value(date(2026, 4, 2))
+        app.text_input(key="vin_upload_ro_number").set_value("580500")
+        next(button for button in app.form_submit_button if button.label == "Add files").click().run(
+            timeout=90
+        )
+        saved = self.store.list_for_vin(VIN_B)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].technician_name, "Derrick Opp")
+        self.assertIn(f"Added 1 file(s) to {VIN_B}.", _ui_text(app))
+
+    def test_admin_tab_lists_uploads_for_admin_and_warranty_admin(self):
+        for role in (ROLE_ADMIN, ROLE_WARRANTY_ADMIN):
+            with self.subTest(role=role):
+                self.harness.role = role
+                app = _run_vin_ui()
+                self.assertEqual(
+                    [tab.label for tab in app.tabs],
+                    ["Search", "Upload", "Library", "Admin"],
+                )
+                self.assertNotIn("Technician", [box.label for box in app.selectbox])
+                text = _ui_text(app)
+                self.assertIn("Who uploaded each file.", text)
+                self.assertIn("Olan Halcomb", text)
+                self.assertIn("alpha-scan.pdf", text)
+                self.assertEqual(
+                    app.selectbox(key="vin_admin_tech_filter").label,
+                    "Filter by technician",
+                )
+                if role == ROLE_WARRANTY_ADMIN:
+                    self.assertNotIn("Delete", [button.label for button in app.button])
+
+    def test_admin_tab_stays_hidden_for_shop_roles(self):
+        for role in (ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_PARTS_MANAGER):
+            with self.subTest(role=role):
+                self.harness.role = role
+                app = _run_vin_ui()
+                self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library"])
+                self.assertNotIn("Who uploaded each file.", _ui_text(app))
+                self.assertNotIn("Filter by technician", [box.label for box in app.selectbox])
 
 
 class PictureAndLibraryTests(unittest.TestCase):
@@ -1663,6 +1876,50 @@ class _IndexClient:
 
     def execute(self):
         return SimpleNamespace(data=self.rows[self.start : self.end + 1])
+
+
+class _MissingTechnicianColumnClient(_UploadClient):
+    def insert(self, row):
+        if "technician_name" in row:
+            raise RuntimeError(
+                "Could not find the 'technician_name' column of 'vin_documents' in the schema cache"
+            )
+        return super().insert(row)
+
+    def table(self, name):
+        self.sink["table"] = name
+        return self
+
+    def select(self, columns):
+        self.sink["columns"] = columns
+        if "technician_name" in columns:
+            raise RuntimeError(
+                "Could not find the 'technician_name' column of 'vin_documents' in the schema cache"
+            )
+        return self
+
+    def range(self, start, end):
+        return self
+
+    def execute(self):
+        if self.fail_insert:
+            raise RuntimeError("insert failed")
+        if self.sink.get("columns"):
+            row = dict(self.sink.get("row") or {})
+            row.setdefault("id", "missing-col")
+            row.setdefault("vin", VIN_A)
+            row.setdefault("repair_order_date", "2026-04-02")
+            row.setdefault("repair_order_number", "RO-9")
+            row.setdefault("document_type", "Scan Report")
+            row.setdefault("original_filename", "scan.pdf")
+            row.setdefault("content_type", "application/pdf")
+            row.setdefault("storage_path", f"{VIN_A}/missing-col/scan.pdf")
+            row.setdefault("byte_size", 4)
+            row.setdefault("uploaded_at", "2026-04-02T00:00:00+00:00")
+            return SimpleNamespace(data=[row] if row.get("original_filename") else [])
+        if "row" in self.sink:
+            return SimpleNamespace(data=[self.sink.get("row")])
+        return SimpleNamespace(data=[])
 
 
 class _DeleteClient:

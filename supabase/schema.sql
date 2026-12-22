@@ -427,6 +427,34 @@ alter table public.vin_documents add column if not exists document_type text not
 do $$ begin if not exists (select 1 from pg_constraint where conname = 'vin_documents_document_type_check') then alter table public.vin_documents add constraint vin_documents_document_type_check check (document_type in ('Scan Report','Before Repair Scan Report','After Repair Scan Report','Vehicle Configuration Report','Before Repair Vehicle Configuration Report','After Repair Vehicle Configuration Report','Pictures','Misc Documents')); end if; end $$;
 update storage.buckets set file_size_limit = 209715200 where id = 'vin-documents';
 
+-- Technician name on VIN uploads. Same statements as
+-- supabase/vin_documents_technician_name.sql.
+alter table public.vin_documents
+    add column if not exists technician_name text;
+
+do $$
+begin
+    if not exists (
+        select 1
+        from pg_constraint
+        where conname = 'vin_documents_technician_name_length'
+          and conrelid = 'public.vin_documents'::regclass
+    ) then
+        alter table public.vin_documents
+            add constraint vin_documents_technician_name_length
+            check (
+                technician_name is null
+                or char_length(btrim(technician_name)) between 1 and 120
+            );
+    end if;
+end $$;
+
+create index if not exists vin_documents_technician_name_idx
+    on public.vin_documents (technician_name);
+
+comment on column public.vin_documents.technician_name is
+    'Technician selected on upload. Null for older files and for uploads that did not choose a technician.';
+
 -- Diagnostic pods. Same statements as supabase/diagnostic_pods.sql.
 
 -- Diagnostic pods: which scan-tool pods the shop has, and which technicians

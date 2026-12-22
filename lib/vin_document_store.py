@@ -18,6 +18,7 @@ from lib.vin_documents import (
     assert_can_delete_vin_document,
     document_sort_key,
     document_to_row,
+    is_missing_technician_column_error,
     library_sort_key,
     is_eligible_for_removal,
     normalize_vin,
@@ -35,11 +36,17 @@ _COLUMNS = (
     "id,vin,repair_order_date,repair_order_number,document_type,original_filename,"
     "content_type,storage_path,byte_size,uploaded_at"
 )
+_COLUMNS_WITH_TECHNICIAN = _COLUMNS + ",technician_name"
 
 
 class SupabaseVinDocumentStore:
     def __init__(self, client) -> None:
         self.client = client
+        self._technician_column_ready: bool | None = None
+
+    def technician_column_ready(self) -> bool:
+        """True when Postgres already has technician_name. Unknown counts as ready until a read fails."""
+        return self._technician_column_ready is not False
 
     def upload(
         self,
@@ -50,9 +57,14 @@ class SupabaseVinDocumentStore:
         repair_order_date: date | None,
         repair_order_number: str | None = None,
         document_type: str | None = None,
+        technician_name: str | None = None,
         uploaded_at=None,
     ) -> VinDocument:
-        """Save one file. Invalid metadata is refused before any bytes are stored."""
+        """Save one file. Invalid metadata is refused before any bytes are stored.
+
+        If technician_name is not on the table yet, the file is still saved
+        without that name so existing uploads keep working.
+        """
         payload = data if isinstance(data, bytes) else bytes(data or b"")
         document = prepare_new_document(
             vin=vin,
@@ -61,6 +73,7 @@ class SupabaseVinDocumentStore:
             repair_order_date=repair_order_date,
             repair_order_number=repair_order_number,
             document_type=document_type,
+            technician_name=technician_name,
             uploaded_at=uploaded_at,
         )
         bucket = self.client.storage.from_(BUCKET_NAME)
@@ -72,7 +85,7 @@ class SupabaseVinDocumentStore:
             file_options={"content-type": document.content_type},
         )
         try:
-            self.client.table(TABLE_NAME).insert(document_to_row(document)).execute()
+            self._insert_row(document)
         except Exception:
             try:
                 bucket.remove([document.storage_path])
@@ -81,21 +94,51 @@ class SupabaseVinDocumentStore:
             raise
         return document
 
+    def _insert_row(self, document: VinDocument) -> None:
+        row = document_to_row(document)
+        if self._technician_column_ready is False:
+            row.pop("technician_name", None)
+            self.client.table(TABLE_NAME).insert(row).execute()
+            return
+        try:
+            self.client.table(TABLE_NAME).insert(row).execute()
+        except Exception as exc:
+            if not is_missing_technician_column_error(exc):
+                raise
+            self._technician_column_ready = False
+            row.pop("technician_name", None)
+            self.client.table(TABLE_NAME).insert(row).execute()
+        else:
+            self._technician_column_ready = True
+
     def list_vins(self) -> list[str]:
         rows = self._select_all("vin")
         return sorted({normalize_vin(str(row.get("vin") or "")) for row in rows if row.get("vin")})
 
     def list_for_vin(self, vin: str) -> list[VinDocument]:
         key = normalize_vin(vin)
-        rows = self._select_all(_COLUMNS, vin=key)
+        rows = self._select_documents(vin=key)
         documents = [row_to_document(row) for row in rows]
         return sorted(documents, key=document_sort_key)
 
     def list_all(self) -> list[VinDocument]:
         """Every file in the vault, newest upload first."""
-        rows = self._select_all(_COLUMNS)
+        rows = self._select_documents()
         documents = [row_to_document(row) for row in rows]
         return sorted(documents, key=library_sort_key)
+
+    def _select_documents(self, **filters: str) -> list[dict]:
+        columns = _COLUMNS if self._technician_column_ready is False else _COLUMNS_WITH_TECHNICIAN
+        try:
+            rows = self._select_all(columns, **filters)
+        except Exception as exc:
+            if columns == _COLUMNS or not is_missing_technician_column_error(exc):
+                raise
+            self._technician_column_ready = False
+            return self._select_all(_COLUMNS, **filters)
+        if columns == _COLUMNS_WITH_TECHNICIAN:
+            self._technician_column_ready = True
+        return rows
 
     def list_vin_repair_orders(self) -> list[tuple[str, str | None]]:
         """Read vin and repair order number from Postgres. Bytes stay in storage."""

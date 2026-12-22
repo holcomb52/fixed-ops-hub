@@ -2,7 +2,8 @@
 
 Technicians, advisors, and warranty admins land here. Admins and the parts
 manager can open it too. Search, Upload, and Library are separate tabs.
-Search is first, so it is the tab that opens.
+Search is first, so it is the tab that opens. The Admin tab is only for the
+main admin and the warranty admin.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from io import BytesIO
 import streamlit as st
 from openpyxl import load_workbook
 
-from lib.app_auth import ROLE_ADMIN, current_role
+from lib.app_auth import ROLE_ADMIN, ROLE_TECHNICIAN, current_role
 from lib.page_ui import html_text, page_hero, section_title
 from lib.supabase_client import get_supabase
 from lib.vin_document_pdf import (
@@ -36,8 +37,11 @@ from lib.vin_documents import (
     INLINE_DOWNLOAD_BYTES,
     VinDocument,
     VinDocumentError,
+    can_view_vin_admin_tab,
     clean_document_type,
     clean_repair_order_number,
+    alphabetical_technician_names,
+    clean_technician_name,
     documents_for_export,
     documents_matching_repair_order,
     export_pdf_filename,
@@ -45,9 +49,11 @@ from lib.vin_documents import (
     filter_documents_by_type,
     format_byte_size,
     group_documents_for_library,
+    load_upload_technician_names,
     normalize_vin,
     repair_order_matches,
     validate_upload_vin,
+    vin_document_technician_sql,
     vin_document_type_sql,
     vin_documents_sql,
 )
@@ -79,13 +85,20 @@ def render() -> None:
     _show_flashes()
 
     # Search is the first tab, so it is the one open after sign-in.
-    search_tab, upload_tab, library_tab = st.tabs(["Search", "Upload", "Library"])
-    with search_tab:
+    tab_labels = ["Search", "Upload", "Library"]
+    show_admin = can_view_vin_admin_tab(current_role())
+    if show_admin:
+        tab_labels.append("Admin")
+    tabs = st.tabs(tab_labels)
+    with tabs[0]:
         _render_search(store)
-    with upload_tab:
+    with tabs[1]:
         _render_upload_panel(store)
-    with library_tab:
+    with tabs[2]:
         _render_library(store)
+    if show_admin:
+        with tabs[3]:
+            _render_admin(store)
 
 
 def _show_flashes() -> None:
@@ -383,6 +396,8 @@ def _render_file(
             unsafe_allow_html=True,
         )
         st.caption(f"{format_byte_size(document.byte_size)} · uploaded {document.uploaded_at:%m/%d/%Y}")
+        if document.technician_name:
+            st.caption(f"Technician {document.technician_name}")
         if show_vin:
             st.caption(f"VIN {document.vin}")
         if highlight:
@@ -568,18 +583,54 @@ def _export_items(store: SupabaseVinDocumentStore, documents: list[VinDocument])
         )
 
 
+def _technician_upload_required() -> bool:
+    return current_role() == ROLE_TECHNICIAN
+
+
+def _upload_technician_names() -> list[str]:
+    try:
+        return alphabetical_technician_names(load_upload_technician_names())
+    except Exception:
+        return []
+
+
 def _render_upload_panel(store: SupabaseVinDocumentStore) -> None:
+    required = (
+        "Every file in this upload uses the same VIN, document type, repair order date, and repair order number. All four are required."
+    )
+    if _technician_upload_required():
+        required = (
+            "Every file in this upload uses the same VIN, technician, document type, repair order date, and repair order number. All five are required."
+        )
     st.markdown(
         section_title(
             "Add files",
-            "Every file in this upload uses the same VIN, document type, repair order date, and repair order number. All four are required. Pictures can be JPEG, PNG, or HEIC. Add several at once, then upload a different repair order separately.",
+            required
+            + " Pictures can be JPEG, PNG, or HEIC. Add several at once, then upload a different repair order separately.",
         ),
         unsafe_allow_html=True,
     )
+    if _technician_upload_required() and not store_records_technician_name(store):
+        st.warning(
+            "Technician names are not stored until supabase/vin_documents_technician_name.sql "
+            "is run in the Supabase SQL Editor. Uploads still save."
+        )
     _render_upload(store)
 
 
+def store_records_technician_name(store: object) -> bool:
+    checker = getattr(store, "technician_column_ready", None)
+    if checker is None:
+        return True
+    try:
+        return bool(checker())
+    except Exception:
+        return True
+
+
 def _render_upload(store: SupabaseVinDocumentStore) -> None:
+    technician_required = _technician_upload_required()
+    technician_names = _upload_technician_names() if technician_required else []
     with st.form("vin_upload_form", clear_on_submit=True):
         vin = st.text_input(
             "VIN",
@@ -587,6 +638,18 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
             placeholder="17-character VIN",
             help="Required. Every file in this upload is saved under this VIN.",
         )
+        technician_name = None
+        if technician_required:
+            technician_name = st.selectbox(
+                "Technician",
+                options=technician_names,
+                index=None,
+                placeholder="Choose your name",
+                key="vin_upload_technician",
+                help="Required. Names come from the technician roster and are listed A to Z.",
+            )
+            if not technician_names:
+                st.caption("No technician names are on the roster yet.")
         uploads = st.file_uploader(
             "Files or pictures",
             key="vin_upload_files",
@@ -635,6 +698,16 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
     except VinDocumentError as exc:
         chosen_type = ""
         problems.append(str(exc))
+    chosen_tech = None
+    if technician_required:
+        try:
+            chosen_tech = clean_technician_name(
+                technician_name,
+                required=True,
+                allowed=technician_names,
+            )
+        except VinDocumentError as exc:
+            problems.append(str(exc))
     if problems:
         for message in problems:
             st.error(message)
@@ -651,6 +724,7 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
                 repair_order_date=repair_order_date,
                 repair_order_number=cleaned_ro,
                 document_type=chosen_type,
+                technician_name=chosen_tech,
             )
             saved += 1
         except VinDocumentError as exc:
@@ -663,6 +737,66 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
             errors.append(f"{upload.name}: {_storage_message(exc)}")
     st.session_state["vin_upload_flash"] = {"saved": saved, "errors": errors, "vin": saved_vin}
     st.rerun()
+
+
+def _render_admin(store: SupabaseVinDocumentStore) -> None:
+    """Who uploaded which VIN Documents file. Admin and warranty admin only."""
+    if not can_view_vin_admin_tab(current_role()):
+        return
+    st.markdown(
+        section_title(
+            "Admin",
+            "Who uploaded each file. Technician names come from the upload dropdown. "
+            "Files saved before a name was recorded show as Not recorded.",
+        ),
+        unsafe_allow_html=True,
+    )
+    if not store_records_technician_name(store):
+        st.warning(
+            "Technician names are not stored until supabase/vin_documents_technician_name.sql "
+            "is run in the Supabase SQL Editor."
+        )
+    try:
+        documents = store.list_all()
+    except Exception as exc:
+        st.error(_storage_message(exc))
+        if _needs_setup(exc):
+            _show_sql()
+        return
+    count = len(documents)
+    st.caption(f"{count} file(s) in the vault." if count else "No files in the vault yet.")
+    if not documents:
+        return
+    names = sorted(
+        {document.technician_name for document in documents if document.technician_name},
+        key=str.casefold,
+    )
+    filter_options = ["All technicians", *names]
+    if any(not document.technician_name for document in documents):
+        filter_options.append("Not recorded")
+    chosen = st.selectbox(
+        "Filter by technician",
+        options=filter_options,
+        key="vin_admin_tech_filter",
+    )
+    shown = documents
+    if chosen == "Not recorded":
+        shown = [document for document in documents if not document.technician_name]
+    elif chosen != "All technicians":
+        shown = [document for document in documents if document.technician_name == chosen]
+    st.caption(f"{len(shown)} of {count} file(s).")
+    rows = [
+        {
+            "Technician": document.technician_name or "Not recorded",
+            "File": document.original_filename,
+            "VIN": document.vin,
+            "RO number": document.repair_order_number or "—",
+            "Document type": document.document_type,
+            "Uploaded": document.uploaded_at.strftime("%m/%d/%Y"),
+        }
+        for document in shown
+    ]
+    st.dataframe(rows, hide_index=True, width="stretch")
 
 
 def _render_library(store: SupabaseVinDocumentStore) -> None:
@@ -818,6 +952,15 @@ def _show_sql() -> None:
             st.code(type_sql, language="sql")
         else:
             st.write("supabase/vin_documents_document_type.sql is missing from this install.")
+        st.markdown(
+            "**Technician name on uploads** (`supabase/vin_documents_technician_name.sql`). "
+            "Uploads still save if this has not been run. Names are stored after it is run."
+        )
+        technician_sql = vin_document_technician_sql()
+        if technician_sql:
+            st.code(technician_sql, language="sql")
+        else:
+            st.write("supabase/vin_documents_technician_name.sql is missing from this install.")
         st.markdown("**VIN document vault** (`supabase/vin_documents.sql`)")
         sql = vin_documents_sql()
         if sql:
@@ -843,6 +986,11 @@ def _needs_setup(exc: BaseException) -> bool:
 
 def _storage_message(exc: BaseException) -> str:
     text = str(exc or "").strip()
+    if "technician_name" in text:
+        return (
+            "VIN documents need the technician name column. "
+            "Open the SQL Editor, run supabase/vin_documents_technician_name.sql, then reboot the app."
+        )
     if "document_type" in text:
         return (
             "VIN documents need the document type column. "

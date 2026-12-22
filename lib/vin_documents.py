@@ -24,7 +24,7 @@ from typing import Iterable, Sequence
 
 from openpyxl import load_workbook
 
-from lib.app_auth import ROLE_ADMIN
+from lib.app_auth import ROLE_ADMIN, ROLE_WARRANTY_ADMIN
 
 RETENTION_MONTHS = 24
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
@@ -37,6 +37,11 @@ SQL_FILE = Path(__file__).resolve().parent.parent / "supabase" / "vin_documents.
 TYPE_SQL_FILE = (
     Path(__file__).resolve().parent.parent / "supabase" / "vin_documents_document_type.sql"
 )
+TECHNICIAN_SQL_FILE = (
+    Path(__file__).resolve().parent.parent / "supabase" / "vin_documents_technician_name.sql"
+)
+TECHNICIAN_NAME_MAX = 120
+VIN_ADMIN_TAB_ROLES = frozenset({ROLE_ADMIN, ROLE_WARRANTY_ADMIN})
 DOCUMENT_TYPES: tuple[str, ...] = (
     "Scan Report",
     "Before Repair Scan Report",
@@ -83,6 +88,7 @@ class VinDocument:
     storage_path: str
     byte_size: int
     uploaded_at: datetime
+    technician_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +131,84 @@ def vin_document_type_sql() -> str:
     if TYPE_SQL_FILE.exists():
         return TYPE_SQL_FILE.read_text().strip()
     return ""
+
+
+def vin_document_technician_sql() -> str:
+    if TECHNICIAN_SQL_FILE.exists():
+        return TECHNICIAN_SQL_FILE.read_text().strip()
+    return ""
+
+
+def can_view_vin_admin_tab(role: str) -> bool:
+    """Admin tab is for the main admin and the warranty admin only."""
+    return role in VIN_ADMIN_TAB_ROLES
+
+
+def alphabetical_technician_names(names: Iterable[str]) -> list[str]:
+    """Unique technician names, A to Z, ignoring case."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        text = " ".join(str(name or "").split())
+        key = text.casefold()
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(text)
+    return sorted(cleaned, key=str.casefold)
+
+
+def load_upload_technician_names() -> list[str]:
+    """Technician names for the VIN Documents upload dropdown.
+
+    Uses the payroll technician roster, which is the shop technician list.
+    Diagnostic pod names are a separate scan-tool list and are not used here.
+    This only reads names. It does not write the roster.
+    """
+    from lib.diagnostic_pod_store import load_payroll_technician_names
+
+    return alphabetical_technician_names(load_payroll_technician_names())
+
+
+def clean_technician_name(
+    value: str | None,
+    *,
+    required: bool = False,
+    allowed: Sequence[str] | None = None,
+) -> str | None:
+    """Collapse whitespace. A required blank name is rejected.
+
+    When ``allowed`` is given, the name must match one of those technicians.
+    """
+    text = " ".join((value or "").split())
+    if not text:
+        if required:
+            raise VinDocumentError("Choose your name from the technician list.")
+        return None
+    if len(text) > TECHNICIAN_NAME_MAX:
+        raise VinDocumentError("Technician name must be 120 characters or fewer.")
+    if allowed is not None:
+        allowed_names = alphabetical_technician_names(allowed)
+        match = next((name for name in allowed_names if name.casefold() == text.casefold()), None)
+        if match is None:
+            raise VinDocumentError("Choose your name from the technician list.")
+        return match
+    return text
+
+
+def stored_technician_name(value: object) -> str | None:
+    text = " ".join(str(value or "").split())
+    return text or None
+
+
+def is_missing_technician_column_error(exc: BaseException) -> bool:
+    text = str(exc or "").lower()
+    if "technician_name" not in text:
+        return False
+    return any(
+        token in text
+        for token in ("pgrst204", "schema cache", "could not find", "42703", "column")
+    )
 
 
 def normalize_vin(value: str) -> str:
@@ -533,6 +617,7 @@ def prepare_new_document(
     repair_order_date: date | None,
     repair_order_number: str | None = None,
     document_type: str | None = None,
+    technician_name: str | None = None,
     uploaded_at: datetime | None = None,
     document_id: str | None = None,
 ) -> VinDocument:
@@ -549,6 +634,7 @@ def prepare_new_document(
         raise VinDocumentError("Repair order date is required.")
     ro_number = clean_repair_order_number(repair_order_number)
     chosen_type = clean_document_type(document_type)
+    chosen_tech = clean_technician_name(technician_name)
     payload = _payload_bytes(data)
     if not payload:
         raise VinDocumentError("That file is empty.")
@@ -572,6 +658,7 @@ def prepare_new_document(
         storage_path=storage_object_path(normalized, doc_id, original),
         byte_size=len(payload),
         uploaded_at=stored_at,
+        technician_name=chosen_tech,
     )
 
 
@@ -587,6 +674,7 @@ def document_to_row(document: VinDocument) -> dict:
         "storage_path": document.storage_path,
         "byte_size": document.byte_size,
         "uploaded_at": document.uploaded_at.astimezone(timezone.utc).isoformat(),
+        "technician_name": document.technician_name,
     }
 
 
@@ -603,6 +691,7 @@ def row_to_document(row: dict) -> VinDocument:
         storage_path=str(row.get("storage_path") or ""),
         byte_size=int(row.get("byte_size") or 0),
         uploaded_at=_parse_datetime(row.get("uploaded_at")),
+        technician_name=stored_technician_name(row.get("technician_name")),
     )
 
 
@@ -622,6 +711,7 @@ class MemoryVinDocumentStore:
         repair_order_date: date | None,
         repair_order_number: str | None = None,
         document_type: str | None = None,
+        technician_name: str | None = None,
         uploaded_at: datetime | None = None,
     ) -> VinDocument:
         """Save one file, or refuse it before anything is stored."""
@@ -632,6 +722,7 @@ class MemoryVinDocumentStore:
             repair_order_date=repair_order_date,
             repair_order_number=repair_order_number,
             document_type=document_type,
+            technician_name=technician_name,
             uploaded_at=uploaded_at,
         )
         self._documents.append(document)

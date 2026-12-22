@@ -40,10 +40,13 @@ from lib.app_auth import (
     ROLE_WARRANTY_ADMIN,
 )
 from lib.vin_document_technician_store import (
+    MISSING_PODS_MESSAGE,
     MISSING_TABLE_MESSAGE,
     MemoryVinDocumentTechnicianStore,
     SupabaseVinDocumentTechnicianStore,
+    load_diagnostic_pod_technician_names,
     load_extra_vin_technician_names,
+    technician_names_from_pod_rows,
 )
 from lib.vin_documents import (
     DOCUMENT_TYPES,
@@ -912,6 +915,10 @@ class SqlSetupTests(unittest.TestCase):
         self.assertIn("vin_document_technicians", enable)
         self.assertIn("Add technician", view)
         self.assertIn("This does not add the technician to payroll.", view)
+        self.assertIn("Diagnostic Pods technicians", view)
+        self.assertIn("diagnostic_pod_techs", (ROOT / "lib" / "vin_document_technician_store.py").read_text())
+        self.assertNotIn("load_payroll_technician_names", view)
+        self.assertNotIn("load_payroll_technician_names", (ROOT / "lib" / "vin_documents.py").read_text())
         self.assertNotIn("save_roster", view)
         self.assertNotIn("lib.tech_roster", view)
         self.assertNotIn("from lib.tech_roster", view)
@@ -1224,7 +1231,7 @@ class VinFolderUiTests(unittest.TestCase):
         HARNESS.vin = VIN_A
         HARNESS.open_folder = True
         HARNESS.ro_filter = ""
-        HARNESS.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        HARNESS.reset_technician_store()
 
     def tearDown(self):
         self.view.get_supabase = self._get_supabase
@@ -1232,7 +1239,7 @@ class VinFolderUiTests(unittest.TestCase):
         self.harness.store = None
         self.harness.open_folder = False
         self.harness.ro_filter = ""
-        self.harness.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        self.harness.reset_technician_store()
 
     def test_search_box_accepts_a_vin_or_repair_order_number(self):
         self.harness.open_folder = False
@@ -1564,7 +1571,8 @@ class TechnicianUploadUiTests(unittest.TestCase):
         HARNESS.open_folder = False
         HARNESS.ro_filter = ""
         HARNESS.technician_names = ["Olan Halcomb", "Carson Linker", "Derrick Opp"]
-        HARNESS.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        HARNESS.extra_technician_names = []
+        HARNESS.reset_technician_store()
 
     def tearDown(self):
         self.view.get_supabase = self._get_supabase
@@ -1574,7 +1582,8 @@ class TechnicianUploadUiTests(unittest.TestCase):
         self.harness.open_folder = False
         self.harness.ro_filter = ""
         self.harness.technician_names = ["Carson Linker", "Derrick Opp", "Olan Halcomb"]
-        self.harness.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        self.harness.extra_technician_names = []
+        self.harness.reset_technician_store()
 
     def test_technician_dropdown_is_alphabetical_and_required(self):
         app = _run_vin_ui()
@@ -1663,10 +1672,10 @@ class AddVinTechnicianTests(unittest.TestCase):
             with self.subTest(role=role):
                 self.assertFalse(can_add_vin_document_technician(role))
 
-        store = MemoryVinDocumentTechnicianStore()
+        store = MemoryVinDocumentTechnicianStore(existing)
         added = store.add("Alex Rivera", role=ROLE_ADMIN, existing_names=existing)
         self.assertEqual(added, "Alex Rivera")
-        self.assertEqual(store.list_names(), ["Alex Rivera"])
+        self.assertEqual(store.list_pod_technician_names(), ["Alex Rivera", "Carson Linker", "Derrick Opp"])
         with self.assertRaises(VinDocumentError) as again:
             store.add("alex  rivera", role=ROLE_WARRANTY_ADMIN, existing_names=existing)
         self.assertEqual(str(again.exception), "Alex Rivera is already on the technician list.")
@@ -1678,27 +1687,40 @@ class AddVinTechnicianTests(unittest.TestCase):
                     str(refused.exception),
                     "Only an admin or the warranty admin can add a technician.",
                 )
-        self.assertEqual(store.list_names(), ["Alex Rivera"])
+        self.assertEqual(
+            store.list_pod_technician_names(),
+            ["Alex Rivera", "Carson Linker", "Derrick Opp"],
+        )
 
-    def test_added_names_join_the_dropdown_without_changing_payroll(self):
+    def test_dropdown_uses_pods_technicians_and_keeps_leftover_vin_names(self):
         roster_path = ROOT / "data" / "tech_roster.json"
         before = roster_path.read_text()
-        extras = MemoryVinDocumentTechnicianStore(["Zoe Hart", "amy brooks"])
+        extras = MemoryVinDocumentTechnicianStore(
+            ["Olan Halcomb", "Carson Linker", "Derrick Opp"],
+            extra_names=["Zoe Hart", "amy brooks"],
+            advisor_names=["Joey Maldonado"],
+        )
         with patch(
-            "lib.diagnostic_pod_store.load_payroll_technician_names",
-            return_value=["Olan Halcomb", "Carson Linker", "Derrick Opp"],
+            "lib.vin_document_technician_store.load_diagnostic_pod_technician_names",
+            return_value=extras.list_pod_technician_names(),
         ), patch(
             "lib.vin_document_technician_store.load_extra_vin_technician_names",
-            return_value=extras.list_names(),
-        ):
+            return_value=extras.list_extra_names(),
+        ), patch(
+            "lib.diagnostic_pod_store.load_payroll_technician_names",
+            return_value=["Kenneth Peterson", "Derrick Opp"],
+        ) as payroll:
             names = load_upload_technician_names()
+        payroll.assert_not_called()
         self.assertEqual(
             names,
             ["amy brooks", "Carson Linker", "Derrick Opp", "Olan Halcomb", "Zoe Hart"],
         )
+        self.assertNotIn("Joey Maldonado", names)
+        self.assertNotIn("Kenneth Peterson", names)
         extras.add("Bea Nguyen", role=ROLE_WARRANTY_ADMIN, existing_names=names)
         self.assertEqual(
-            alphabetical_technician_names([*names, *extras.list_names()]),
+            extras.list_names(),
             [
                 "amy brooks",
                 "Bea Nguyen",
@@ -1710,37 +1732,76 @@ class AddVinTechnicianTests(unittest.TestCase):
         )
         self.assertEqual(roster_path.read_text(), before)
 
-    def test_missing_table_keeps_the_payroll_dropdown_and_refuses_the_add(self):
+    def test_pod_rows_leave_advisors_out_and_sort_a_to_z(self):
+        names = technician_names_from_pod_rows(
+            [
+                {"name": "Olan Halcomb", "role": "technician"},
+                {"name": "Joey Maldonado", "role": "advisor"},
+                {"name": "Derrick Opp", "role": "technician"},
+                {"name": "Carson Linker", "role": ""},
+            ]
+        )
+        self.assertEqual(names, ["Carson Linker", "Derrick Opp", "Olan Halcomb"])
+
+    def test_missing_pods_table_fails_safely_and_refuses_the_add(self):
         missing = MemoryVinDocumentTechnicianStore(ready=False)
-        self.assertEqual(missing.list_names(), [])
+        with self.assertRaises(VinDocumentError) as unread:
+            missing.list_names()
+        self.assertEqual(str(unread.exception), MISSING_PODS_MESSAGE)
         self.assertFalse(missing.table_ready())
         with self.assertRaises(VinDocumentError) as caught:
             missing.add("Alex Rivera", role=ROLE_ADMIN, existing_names=["Derrick Opp"])
         self.assertEqual(str(caught.exception), MISSING_TABLE_MESSAGE)
         self.assertEqual(load_extra_vin_technician_names(missing), [])
 
-        client = _MissingVinTechnicianTableClient()
+        client = _MissingPodTechsTableClient()
         remote = SupabaseVinDocumentTechnicianStore(client)
-        self.assertEqual(remote.list_names(), [])
-        self.assertFalse(remote.table_ready())
         with self.assertRaises(VinDocumentError) as remote_missing:
+            remote.list_names()
+        self.assertEqual(str(remote_missing.exception), MISSING_PODS_MESSAGE)
+        self.assertFalse(remote.table_ready())
+        with self.assertRaises(VinDocumentError) as remote_add:
             remote.add("Alex Rivera", role=ROLE_ADMIN, existing_names=["Derrick Opp"])
-        self.assertEqual(str(remote_missing.exception), MISSING_TABLE_MESSAGE)
+        self.assertEqual(str(remote_add.exception), MISSING_PODS_MESSAGE)
         self.assertEqual(client.inserted, [])
+        with self.assertRaises(VinDocumentError) as loaded:
+            load_diagnostic_pod_technician_names(client)
+        self.assertEqual(str(loaded.exception), MISSING_PODS_MESSAGE)
 
-        ready = _VinTechnicianTableClient([{"name": "Zoe Hart"}])
+        ready = _PodTechnicianTableClient(
+            [
+                {"name": "Derrick Opp", "role": "technician"},
+                {"name": "Joey Maldonado", "role": "advisor"},
+                {"name": "Carson Linker", "role": "technician"},
+            ],
+            extra_rows=[{"name": "Zoe Hart"}],
+        )
         store = SupabaseVinDocumentTechnicianStore(ready)
-        self.assertEqual(store.list_names(), ["Zoe Hart"])
+        self.assertEqual(store.list_names(), ["Carson Linker", "Derrick Opp", "Zoe Hart"])
+        self.assertEqual(
+            load_diagnostic_pod_technician_names(ready),
+            ["Carson Linker", "Derrick Opp"],
+        )
         saved = store.add("Alex Rivera", role=ROLE_ADMIN, existing_names=["Zoe Hart"])
         self.assertEqual(saved, "Alex Rivera")
-        self.assertEqual(ready.inserted, [{"name": "Alex Rivera"}])
+        self.assertEqual(ready.inserted, [{"name": "Alex Rivera", "role": "technician"}])
+        self.assertEqual(ready.extra_inserted, [])
+        with self.assertRaises(VinDocumentError) as duplicate:
+            store.add("  derrick   opp ", role=ROLE_ADMIN)
+        self.assertEqual(str(duplicate.exception), "Derrick Opp is already on the technician list.")
+        with self.assertRaises(VinDocumentError) as advisor:
+            store.add("Joey Maldonado", role=ROLE_ADMIN)
+        self.assertEqual(
+            str(advisor.exception),
+            "Joey Maldonado is already on the Diagnostic Pods list.",
+        )
         with self.assertRaises(VinDocumentError) as denied:
             store.add("Jamie Cole", role=ROLE_TECHNICIAN, existing_names=["Zoe Hart"])
         self.assertEqual(
             str(denied.exception),
             "Only an admin or the warranty admin can add a technician.",
         )
-        self.assertEqual(ready.inserted, [{"name": "Alex Rivera"}])
+        self.assertEqual(ready.inserted, [{"name": "Alex Rivera", "role": "technician"}])
 
 
 class AddVinTechnicianUiTests(unittest.TestCase):
@@ -1771,7 +1832,8 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         HARNESS.open_folder = False
         HARNESS.ro_filter = ""
         HARNESS.technician_names = ["Olan Halcomb", "Carson Linker", "Derrick Opp"]
-        HARNESS.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        HARNESS.extra_technician_names = []
+        HARNESS.reset_technician_store()
 
     def tearDown(self):
         self.view.get_supabase = self._get_supabase
@@ -1782,14 +1844,15 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         self.harness.open_folder = False
         self.harness.ro_filter = ""
         self.harness.technician_names = ["Carson Linker", "Derrick Opp", "Olan Halcomb"]
-        self.harness.extra_technician_store = MemoryVinDocumentTechnicianStore()
+        self.harness.extra_technician_names = []
+        self.harness.reset_technician_store()
         self.harness.role = "admin"
 
     def test_admin_and_warranty_admin_can_add_a_technician(self):
         for role in (ROLE_ADMIN, ROLE_WARRANTY_ADMIN):
             with self.subTest(role=role):
                 self.harness.role = role
-                self.harness.extra_technician_store = MemoryVinDocumentTechnicianStore()
+                self.harness.reset_technician_store()
                 app = _run_vin_ui()
                 self.assertEqual(
                     [tab.label for tab in app.tabs],
@@ -1798,6 +1861,7 @@ class AddVinTechnicianUiTests(unittest.TestCase):
                 self.assertIn("Add technician", [button.label for button in app.button])
                 self.assertEqual(app.text_input(key="vin_admin_new_tech_name").label, "Technician name")
                 self.assertIn("This does not add the technician to payroll.", _ui_text(app))
+                self.assertIn("Diagnostic Pods roster", _ui_text(app))
 
     def test_successful_add_clears_the_form_and_sorts_the_dropdown(self):
         app = _run_vin_ui()
@@ -1807,8 +1871,11 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         self.assertIn("Added Bea Nguyen.", _ui_text(app))
         self.assertEqual(app.text_input(key="vin_admin_new_tech_name").value, "")
         self.assertIn("Add technician", [button.label for button in app.button])
-        self.assertEqual(self.harness.extra_technician_store.list_names(), ["Bea Nguyen"])
-        self.assertIn("Added for VIN Documents: Bea Nguyen", _ui_text(app))
+        self.assertIn("Bea Nguyen", self.harness.extra_technician_store.list_pod_technician_names())
+        self.assertEqual(
+            self.harness.extra_technician_store.list_pod_technician_names(),
+            ["Bea Nguyen", "Carson Linker", "Derrick Opp", "Olan Halcomb"],
+        )
 
         self.harness.role = ROLE_TECHNICIAN
         tech_app = _run_vin_ui()
@@ -1819,36 +1886,59 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         )
         self.assertNotIn("Add technician", [button.label for button in tech_app.button])
 
+    def test_leftover_vin_names_stay_on_the_dropdown_and_advisors_do_not(self):
+        self.harness.extra_technician_names = ["Zoe Hart"]
+        self.harness.reset_technician_store()
+        self.harness.role = ROLE_TECHNICIAN
+        app = _run_vin_ui()
+        self.assertEqual(
+            list(app.selectbox(key="vin_upload_technician").options),
+            ["Carson Linker", "Derrick Opp", "Olan Halcomb", "Zoe Hart"],
+        )
+        self.assertNotIn("Joey Maldonado", list(app.selectbox(key="vin_upload_technician").options))
+
+        self.harness.role = ROLE_ADMIN
+        admin_app = _run_vin_ui()
+        admin_app.text_input(key="vin_admin_new_tech_name").set_value("zoe  hart")
+        admin_app.button(key="vin_admin_add_tech_btn").click().run(timeout=90)
+        self.assertIn("Zoe Hart is already on the technician list.", _ui_text(admin_app))
+
     def test_failed_add_keeps_the_typed_name(self):
         app = _run_vin_ui()
         app.text_input(key="vin_admin_new_tech_name").set_value("   ")
         app.button(key="vin_admin_add_tech_btn").click().run(timeout=90)
         self.assertIn("Enter a technician name.", _ui_text(app))
         self.assertEqual(app.text_input(key="vin_admin_new_tech_name").value, "   ")
-        self.assertEqual(self.harness.extra_technician_store.list_names(), [])
+        self.assertEqual(
+            self.harness.extra_technician_store.list_pod_technician_names(),
+            ["Carson Linker", "Derrick Opp", "Olan Halcomb"],
+        )
 
         app.text_input(key="vin_admin_new_tech_name").set_value("  derrick   opp ")
         app.button(key="vin_admin_add_tech_btn").click().run(timeout=90)
         self.assertIn("Derrick Opp is already on the technician list.", _ui_text(app))
         self.assertEqual(app.text_input(key="vin_admin_new_tech_name").value, "  derrick   opp ")
-        self.assertEqual(self.harness.extra_technician_store.list_names(), [])
+        self.assertEqual(
+            self.harness.extra_technician_store.list_pod_technician_names(),
+            ["Carson Linker", "Derrick Opp", "Olan Halcomb"],
+        )
 
-    def test_missing_table_shows_sql_and_keeps_the_typed_name(self):
-        self.harness.extra_technician_store = MemoryVinDocumentTechnicianStore(ready=False)
+    def test_missing_pods_table_shows_a_clear_message_and_keeps_the_typed_name(self):
+        self.harness.reset_technician_store(ready=False)
         app = _run_vin_ui()
-        self.assertIn(MISSING_TABLE_MESSAGE, _ui_text(app))
+        self.assertIn(MISSING_PODS_MESSAGE, _ui_text(app))
         app.text_input(key="vin_admin_new_tech_name").set_value("Alex Rivera")
         app.button(key="vin_admin_add_tech_btn").click().run(timeout=90)
-        self.assertIn(MISSING_TABLE_MESSAGE, _ui_text(app))
+        self.assertIn(MISSING_PODS_MESSAGE, _ui_text(app))
         self.assertEqual(app.text_input(key="vin_admin_new_tech_name").value, "Alex Rivera")
-        self.assertEqual(self.harness.extra_technician_store.list_names(), [])
+        with self.assertRaises(VinDocumentError):
+            self.harness.extra_technician_store.list_pod_technician_names()
 
         self.harness.role = ROLE_TECHNICIAN
         tech_app = _run_vin_ui()
-        self.assertEqual(
-            list(tech_app.selectbox(key="vin_upload_technician").options),
-            ["Carson Linker", "Derrick Opp", "Olan Halcomb"],
-        )
+        self.assertEqual(len(tech_app.exception), 0)
+        self.assertIn(MISSING_PODS_MESSAGE, _ui_text(tech_app))
+        self.assertNotIn("vin_upload_technician", [box.key for box in tech_app.selectbox])
 
 
 class PictureAndLibraryTests(unittest.TestCase):
@@ -2199,29 +2289,45 @@ class _DeleteClient:
         return SimpleNamespace(data=[])
 
 
-class _VinTechnicianTableClient:
-    def __init__(self, rows):
-        self.rows = list(rows)
+class _PodTechnicianTableClient:
+    def __init__(self, rows, extra_rows=None):
+        self.rows = [dict(row) for row in rows]
+        self.extra_rows = [dict(row) for row in extra_rows or []]
         self.inserted = []
+        self.extra_inserted = []
         self.table_name = None
+        self._pending_insert = None
 
     def table(self, name):
         self.table_name = name
+        self._pending_insert = None
         return self
 
     def select(self, _columns):
+        self._pending_insert = None
         return self
 
     def insert(self, row):
-        self.inserted.append(dict(row))
-        self.rows.append(dict(row))
+        self._pending_insert = dict(row)
         return self
 
     def execute(self):
+        if self._pending_insert is not None:
+            row = dict(self._pending_insert)
+            self._pending_insert = None
+            if self.table_name == "vin_document_technicians":
+                self.extra_inserted.append(row)
+                self.extra_rows.append(row)
+            else:
+                self.inserted.append(row)
+                self.rows.append(row)
+            return SimpleNamespace(data=[row])
+        if self.table_name == "vin_document_technicians":
+            return SimpleNamespace(data=list(self.extra_rows))
         return SimpleNamespace(data=list(self.rows))
 
 
-class _MissingVinTechnicianTableClient:
+class _MissingPodTechsTableClient:
     def __init__(self):
         self.inserted = []
 
@@ -2237,7 +2343,7 @@ class _MissingVinTechnicianTableClient:
 
     def execute(self):
         raise RuntimeError(
-            "Could not find the table 'public.vin_document_technicians' in the schema cache"
+            "Could not find the table 'public.diagnostic_pod_techs' in the schema cache"
         )
 
 

@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from PIL import Image
@@ -48,6 +49,19 @@ from lib.vin_document_technician_store import (
     load_extra_vin_technician_names,
     technician_names_from_pod_rows,
 )
+from lib.vin_document_report import (
+    INVALID_RANGE_MESSAGE,
+    NOT_RECORDED_LABEL,
+    build_technician_upload_report,
+    month_to_date_range,
+    uploaded_eastern_date,
+    validate_report_date_range,
+)
+from lib.vin_document_report_pdf import (
+    REPORT_TITLE,
+    generate_vin_technician_upload_report_pdf,
+    vin_technician_upload_report_pdf_filename,
+)
 from lib.vin_documents import (
     DOCUMENT_TYPES,
     MAX_UPLOAD_BYTES,
@@ -59,6 +73,7 @@ from lib.vin_documents import (
     alphabetical_technician_names,
     can_add_vin_document_technician,
     can_view_vin_admin_tab,
+    can_view_vin_report_tab,
     clean_technician_name,
     document_to_row,
     documents_for_export,
@@ -905,7 +920,9 @@ class SqlSetupTests(unittest.TestCase):
         self.assertNotIn("technician_name", standalone)
         self.assertIn("Choose your name", view)
         self.assertIn("can_view_vin_admin_tab", view)
+        self.assertIn("can_view_vin_report_tab", view)
         self.assertIn('tab_labels.append("Admin")', view)
+        self.assertIn('tab_labels.append("Report")', view)
         extra_sql = (ROOT / "supabase" / "vin_document_technicians.sql").read_text()
         enable = (ROOT / "supabase" / "enable_rls.sql").read_text()
         self.assertIn("create table if not exists public.vin_document_technicians", extra_sql)
@@ -930,6 +947,10 @@ class _UiStore(MemoryVinDocumentStore):
     def __init__(self) -> None:
         super().__init__()
         self.downloads = 0
+        self._technician_column_ready = True
+
+    def technician_column_ready(self) -> bool:
+        return self._technician_column_ready
 
     def download(self, storage_path: str) -> bytes:
         self.downloads += 1
@@ -946,7 +967,15 @@ def _ui_text(at) -> str:
             parts.append(str(getattr(element, "value", "") or ""))
     for element in at.button:
         parts.append(element.label or "")
+    for element in getattr(at, "dataframe", []):
+        value = getattr(element, "value", None)
+        if value is not None:
+            parts.append(str(value))
     return "\n".join(parts)
+
+
+def _pdf_text(data: bytes) -> str:
+    return "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages)
 
 
 def _run_vin_ui(timeout: int = 90):
@@ -1446,6 +1475,7 @@ class VinFolderUiTests(unittest.TestCase):
         self.assertIn(f"Added 2 file(s) to {VIN_B}.", _ui_text(app))
         self.assertIn("left.png", _ui_text(app))
         self.assertEqual([tab.label for tab in app.tabs], ["Search", "Upload", "Library", "Admin"])
+        self.assertNotIn("Report", [tab.label for tab in app.tabs])
         self.assertTrue(all(item.technician_name is None for item in saved))
 
 
@@ -1466,6 +1496,19 @@ class TechnicianUploadTests(unittest.TestCase):
         for role in (ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_PARTS_MANAGER, "", "Admin"):
             with self.subTest(role=role):
                 self.assertFalse(can_view_vin_admin_tab(role))
+
+    def test_report_tab_is_only_for_the_main_admin(self):
+        self.assertTrue(can_view_vin_report_tab(ROLE_ADMIN))
+        for role in (
+            ROLE_WARRANTY_ADMIN,
+            ROLE_TECHNICIAN,
+            ROLE_ADVISOR,
+            ROLE_PARTS_MANAGER,
+            "",
+            "Admin",
+        ):
+            with self.subTest(role=role):
+                self.assertFalse(can_view_vin_report_tab(role))
 
     def test_technician_name_is_stored_and_unknown_names_are_refused(self):
         self.assertEqual(
@@ -1618,13 +1661,17 @@ class TechnicianUploadUiTests(unittest.TestCase):
         self.assertIn(f"Added 1 file(s) to {VIN_B}.", _ui_text(app))
 
     def test_admin_tab_lists_uploads_for_admin_and_warranty_admin(self):
+        expected_tabs = {
+            ROLE_ADMIN: ["Search", "Upload", "Library", "Report", "Admin"],
+            ROLE_WARRANTY_ADMIN: ["Search", "Upload", "Library", "Admin"],
+        }
         for role in (ROLE_ADMIN, ROLE_WARRANTY_ADMIN):
             with self.subTest(role=role):
                 self.harness.role = role
                 app = _run_vin_ui()
                 self.assertEqual(
                     [tab.label for tab in app.tabs],
-                    ["Search", "Upload", "Library", "Admin"],
+                    expected_tabs[role],
                 )
                 self.assertNotIn("Technician", [box.label for box in app.selectbox])
                 text = _ui_text(app)
@@ -1849,6 +1896,10 @@ class AddVinTechnicianUiTests(unittest.TestCase):
         self.harness.role = "admin"
 
     def test_admin_and_warranty_admin_can_add_a_technician(self):
+        expected_tabs = {
+            ROLE_ADMIN: ["Search", "Upload", "Library", "Report", "Admin"],
+            ROLE_WARRANTY_ADMIN: ["Search", "Upload", "Library", "Admin"],
+        }
         for role in (ROLE_ADMIN, ROLE_WARRANTY_ADMIN):
             with self.subTest(role=role):
                 self.harness.role = role
@@ -1856,7 +1907,7 @@ class AddVinTechnicianUiTests(unittest.TestCase):
                 app = _run_vin_ui()
                 self.assertEqual(
                     [tab.label for tab in app.tabs],
-                    ["Search", "Upload", "Library", "Admin"],
+                    expected_tabs[role],
                 )
                 self.assertIn("Add technician", [button.label for button in app.button])
                 self.assertEqual(app.text_input(key="vin_admin_new_tech_name").label, "Technician name")
@@ -2325,6 +2376,315 @@ class _PodTechnicianTableClient:
         if self.table_name == "vin_document_technicians":
             return SimpleNamespace(data=list(self.extra_rows))
         return SimpleNamespace(data=list(self.rows))
+
+
+def _upload_report_file(store, *, filename, technician_name, uploaded_at, vin=VIN_A):
+    return store.upload(
+        vin=vin,
+        filename=filename,
+        data=_pdf(filename),
+        repair_order_date=date(2026, 3, 2),
+        repair_order_number="580317",
+        document_type="Scan Report",
+        technician_name=technician_name,
+        uploaded_at=uploaded_at,
+    )
+
+
+class TechnicianUploadReportTests(unittest.TestCase):
+    def test_month_to_date_defaults_to_the_eastern_month(self):
+        self.assertEqual(
+            month_to_date_range(date(2026, 12, 28)),
+            (date(2026, 12, 1), date(2026, 12, 28)),
+        )
+        self.assertIsNone(validate_report_date_range(date(2026, 12, 1), date(2026, 12, 1)))
+        self.assertEqual(
+            validate_report_date_range(date(2026, 12, 8), date(2026, 12, 1)),
+            INVALID_RANGE_MESSAGE,
+        )
+        self.assertEqual(validate_report_date_range(None, date(2026, 12, 1)), "Choose a start date and an end date.")
+
+    def test_eastern_midnight_boundaries_use_new_york_dates(self):
+        # 11:59 PM EST on March 1 is still March 1 in New York, even though UTC is March 2.
+        late_est = datetime(2026, 3, 2, 4, 59, tzinfo=timezone.utc)
+        midnight_est = datetime(2026, 3, 2, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual(uploaded_eastern_date(late_est), date(2026, 3, 1))
+        self.assertEqual(uploaded_eastern_date(midnight_est), date(2026, 3, 2))
+        # 11:59 PM EDT on July 1 is still July 1 in New York.
+        late_edt = datetime(2026, 7, 2, 3, 59, tzinfo=timezone.utc)
+        midnight_edt = datetime(2026, 7, 2, 4, 0, tzinfo=timezone.utc)
+        self.assertEqual(uploaded_eastern_date(late_edt), date(2026, 7, 1))
+        self.assertEqual(uploaded_eastern_date(midnight_edt), date(2026, 7, 2))
+
+        store = MemoryVinDocumentStore()
+        _upload_report_file(
+            store,
+            filename="late-est.pdf",
+            technician_name="Derrick Opp",
+            uploaded_at=late_est,
+        )
+        _upload_report_file(
+            store,
+            filename="midnight-est.pdf",
+            technician_name="Derrick Opp",
+            uploaded_at=midnight_est,
+        )
+        march_first = build_technician_upload_report(
+            store.list_all(),
+            ["Derrick Opp"],
+            date(2026, 3, 1),
+            date(2026, 3, 1),
+        )
+        march_second = build_technician_upload_report(
+            store.list_all(),
+            ["Derrick Opp"],
+            date(2026, 3, 2),
+            date(2026, 3, 2),
+        )
+        self.assertEqual(march_first.rows[0].uploads, 1)
+        self.assertEqual(march_first.total, 1)
+        self.assertEqual(march_second.rows[0].uploads, 1)
+        self.assertEqual(march_second.total, 1)
+
+    def test_counts_sort_a_to_z_and_keep_zero_upload_roster_names(self):
+        store = MemoryVinDocumentStore()
+        _upload_report_file(
+            store,
+            filename="olan-1.pdf",
+            technician_name="Olan Halcomb",
+            uploaded_at=datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            store,
+            filename="olan-2.pdf",
+            technician_name="olan  halcomb",
+            uploaded_at=datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            store,
+            filename="guest.pdf",
+            technician_name="Zoe Hart",
+            uploaded_at=datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            store,
+            filename="blank.pdf",
+            technician_name=None,
+            uploaded_at=datetime(2026, 12, 12, 16, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            store,
+            filename="outside.pdf",
+            technician_name="Carson Linker",
+            uploaded_at=datetime(2026, 11, 30, 16, 0, tzinfo=timezone.utc),
+        )
+        report = build_technician_upload_report(
+            store.list_all(),
+            ["Olan Halcomb", "Carson Linker", "Derrick Opp"],
+            date(2026, 12, 1),
+            date(2026, 12, 28),
+        )
+        self.assertEqual(
+            [(row.name, row.uploads) for row in report.rows],
+            [
+                ("Carson Linker", 0),
+                ("Derrick Opp", 0),
+                ("Olan Halcomb", 2),
+                ("Zoe Hart", 1),
+            ],
+        )
+        self.assertEqual(report.unrecorded, 1)
+        self.assertEqual(report.total, 4)
+        self.assertTrue(report.has_unrecorded)
+
+    def test_invalid_range_is_refused_before_a_report_is_built(self):
+        with self.assertRaises(ValueError) as caught:
+            build_technician_upload_report([], ["Derrick Opp"], date(2026, 12, 8), date(2026, 12, 1))
+        self.assertEqual(str(caught.exception), INVALID_RANGE_MESSAGE)
+
+    def test_pdf_lists_the_range_names_counts_and_total(self):
+        store = MemoryVinDocumentStore()
+        _upload_report_file(
+            store,
+            filename="derrick.pdf",
+            technician_name="Derrick Opp",
+            uploaded_at=datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            store,
+            filename="unknown.pdf",
+            technician_name="",
+            uploaded_at=datetime(2026, 12, 5, 18, 0, tzinfo=timezone.utc),
+        )
+        report = build_technician_upload_report(
+            store.list_all(),
+            ["Olan Halcomb", "Derrick Opp", "Carson Linker"],
+            date(2026, 12, 1),
+            date(2026, 12, 28),
+        )
+        when = datetime(2026, 12, 28, 9, 5, tzinfo=ZoneInfo("America/New_York"))
+        pdf = generate_vin_technician_upload_report_pdf(report, generated_at=when)
+        self.assertTrue(pdf.startswith(b"%PDF"))
+        self.assertGreater(len(pdf), 200)
+        self.assertEqual(
+            vin_technician_upload_report_pdf_filename(report.start, report.end),
+            "vin-documents-technician-upload-report-2026-12-01-to-2026-12-28.pdf",
+        )
+        text = _pdf_text(pdf)
+        self.assertIn(REPORT_TITLE, text)
+        self.assertIn("12/01/2026", text)
+        self.assertIn("12/28/2026", text)
+        self.assertIn("December 28, 2026, 9:05 AM ET", text)
+        self.assertLess(text.index("Carson Linker"), text.index("Derrick Opp"))
+        self.assertLess(text.index("Derrick Opp"), text.index("Olan Halcomb"))
+        self.assertIn(NOT_RECORDED_LABEL, text)
+        self.assertIn("Total uploads: 2", text)
+        self.assertIn("Carson Linker", text)
+        self.assertIn("Olan Halcomb", text)
+
+
+class TechnicianUploadReportUiTests(unittest.TestCase):
+    def setUp(self):
+        import views.vin_documents as view
+
+        from tests.vin_ui_state import HARNESS
+
+        self.view = view
+        self._get_supabase = view.get_supabase
+        self._store_cls = view.SupabaseVinDocumentStore
+        self._tech_store = view.get_vin_technician_store
+        self._load_names = view.load_upload_technician_names
+        self.harness = HARNESS
+        self.store = _UiStore()
+        _upload_report_file(
+            self.store,
+            filename="olan.pdf",
+            technician_name="Olan Halcomb",
+            uploaded_at=datetime(2026, 12, 10, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            self.store,
+            filename="guest.pdf",
+            technician_name="Zoe Hart",
+            uploaded_at=datetime(2026, 12, 11, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            self.store,
+            filename="blank.pdf",
+            technician_name=None,
+            uploaded_at=datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc),
+        )
+        _upload_report_file(
+            self.store,
+            filename="late-nov.pdf",
+            technician_name="Carson Linker",
+            uploaded_at=datetime(2026, 12, 1, 4, 30, tzinfo=timezone.utc),
+        )
+        HARNESS.store = self.store
+        HARNESS.role = ROLE_ADMIN
+        HARNESS.vin = VIN_A
+        HARNESS.open_folder = False
+        HARNESS.ro_filter = ""
+        HARNESS.technician_names = ["Olan Halcomb", "Carson Linker", "Derrick Opp"]
+        HARNESS.extra_technician_names = []
+        HARNESS.reset_technician_store()
+
+    def tearDown(self):
+        self.view.get_supabase = self._get_supabase
+        self.view.SupabaseVinDocumentStore = self._store_cls
+        self.view.get_vin_technician_store = self._tech_store
+        self.view.load_upload_technician_names = self._load_names
+        self.harness.store = None
+        self.harness.open_folder = False
+        self.harness.ro_filter = ""
+        self.harness.technician_names = ["Carson Linker", "Derrick Opp", "Olan Halcomb"]
+        self.harness.extra_technician_names = []
+        self.harness.reset_technician_store()
+        self.harness.role = "admin"
+
+    def _set_range(self, app, start, end):
+        app.date_input(key="vin_report_start").set_value(start)
+        app.date_input(key="vin_report_end").set_value(end)
+        app.run(timeout=90)
+        self.assertEqual(len(app.exception), 0)
+        return app
+
+    def test_report_tab_is_visible_only_for_the_main_admin(self):
+        app = _run_vin_ui()
+        self.assertEqual(
+            [tab.label for tab in app.tabs],
+            ["Search", "Upload", "Library", "Report", "Admin"],
+        )
+        text = _ui_text(app)
+        self.assertIn("Technician upload report", text)
+        self.assertIn("Export to PDF", [button.label for button in app.download_button])
+        start_default, end_default = month_to_date_range()
+        self.assertEqual(app.date_input(key="vin_report_start").value, start_default)
+        self.assertEqual(app.date_input(key="vin_report_end").value, end_default)
+
+        for role in (ROLE_WARRANTY_ADMIN, ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_PARTS_MANAGER):
+            with self.subTest(role=role):
+                self.harness.role = role
+                other = _run_vin_ui()
+                labels = [tab.label for tab in other.tabs]
+                self.assertNotIn("Report", labels)
+                self.assertNotIn("Technician upload report", _ui_text(other))
+                self.assertNotIn("vin_report_export_pdf", [button.key for button in other.download_button])
+                if role == ROLE_WARRANTY_ADMIN:
+                    self.assertEqual(labels, ["Search", "Upload", "Library", "Admin"])
+                else:
+                    self.assertEqual(labels, ["Search", "Upload", "Library"])
+
+    def test_report_filters_by_eastern_dates_and_lists_counts(self):
+        app = _run_vin_ui()
+        app = self._set_range(app, date(2026, 12, 1), date(2026, 12, 28))
+        report_rows = app.dataframe[0].value
+        self.assertEqual(
+            list(report_rows["Technician"]),
+            ["Carson Linker", "Derrick Opp", "Olan Halcomb", "Zoe Hart", NOT_RECORDED_LABEL],
+        )
+        self.assertEqual(list(report_rows["Uploads"]), [0, 0, 1, 1, 1])
+        self.assertIn("Total uploads: 3", _ui_text(app))
+
+        # 04:30 UTC on Dec 1 is still Nov 30 in Eastern time, so a December range leaves it out.
+        november = self._set_range(_run_vin_ui(), date(2026, 11, 30), date(2026, 11, 30))
+        november_rows = november.dataframe[0].value
+        self.assertEqual(
+            list(november_rows["Technician"]),
+            ["Carson Linker", "Derrick Opp", "Olan Halcomb"],
+        )
+        self.assertEqual(list(november_rows["Uploads"]), [1, 0, 0])
+        self.assertIn("Total uploads: 1", _ui_text(november))
+        self.assertNotIn(NOT_RECORDED_LABEL, list(november_rows["Technician"]))
+
+        download = app.download_button(key="vin_report_export_pdf")
+        self.assertEqual(download.label, "Export to PDF")
+
+    def test_invalid_range_shows_a_message_and_skips_the_pdf(self):
+        app = _run_vin_ui()
+        app = self._set_range(app, date(2026, 12, 20), date(2026, 12, 1))
+        self.assertIn(INVALID_RANGE_MESSAGE, _ui_text(app))
+        self.assertNotIn("Total uploads:", _ui_text(app))
+        self.assertNotIn(
+            "vin_report_export_pdf",
+            [button.key for button in app.download_button],
+        )
+
+    def test_missing_roster_and_technician_column_are_handled(self):
+        self.harness.reset_technician_store(ready=False)
+        missing_roster = _run_vin_ui()
+        missing_roster = self._set_range(missing_roster, date(2026, 12, 1), date(2026, 12, 28))
+        self.assertIn(MISSING_PODS_MESSAGE, _ui_text(missing_roster))
+        roster_rows = missing_roster.dataframe[0].value
+        self.assertEqual(list(roster_rows["Technician"]), ["Olan Halcomb", "Zoe Hart", NOT_RECORDED_LABEL])
+        self.assertIn("Total uploads: 3", _ui_text(missing_roster))
+
+        self.harness.reset_technician_store()
+        self.store._technician_column_ready = False
+        missing_column = _run_vin_ui()
+        missing_column = self._set_range(missing_column, date(2026, 12, 1), date(2026, 12, 28))
+        self.assertIn("vin_documents_technician_name.sql", _ui_text(missing_column))
+        self.assertIn("counted as Not recorded", _ui_text(missing_column))
 
 
 class _MissingPodTechsTableClient:

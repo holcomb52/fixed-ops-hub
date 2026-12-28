@@ -153,6 +153,11 @@ def can_view_vin_admin_tab(role: str) -> bool:
     return role in VIN_ADMIN_TAB_ROLES
 
 
+def can_view_vin_report_tab(role: str) -> bool:
+    """Report tab is only for the main admin login."""
+    return role == ROLE_ADMIN
+
+
 def can_add_vin_document_technician(role: str) -> bool:
     """Only the main admin and the warranty admin can add a VIN Documents technician."""
     return can_view_vin_admin_tab(role)

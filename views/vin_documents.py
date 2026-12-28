@@ -3,14 +3,15 @@
 Technicians, advisors, and warranty admins land here. Admins and the parts
 manager can open it too. Search, Upload, and Library are separate tabs.
 Search is first, so it is the tab that opens. The Admin tab is only for the
-main admin and the warranty admin.
+main admin and the warranty admin. The Report tab is only for the main admin.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from html import escape
 from io import BytesIO
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 from openpyxl import load_workbook
@@ -31,6 +32,18 @@ from lib.vin_document_pdf import (
     pdf_preview_pages,
 )
 from lib.vin_document_store import SIGNED_URL_SECONDS, SupabaseVinDocumentStore
+from lib.vin_document_report import (
+    NOT_RECORDED_LABEL,
+    build_technician_upload_report,
+    format_report_range,
+    month_to_date_range,
+    report_table_rows,
+    validate_report_date_range,
+)
+from lib.vin_document_report_pdf import (
+    generate_vin_technician_upload_report_pdf,
+    vin_technician_upload_report_pdf_filename,
+)
 from lib.vin_document_technician_store import (
     MISSING_PODS_MESSAGE,
     SupabaseVinDocumentTechnicianStore,
@@ -45,6 +58,7 @@ from lib.vin_documents import (
     VinDocumentError,
     can_add_vin_document_technician,
     can_view_vin_admin_tab,
+    can_view_vin_report_tab,
     clean_document_type,
     clean_repair_order_number,
     alphabetical_technician_names,
@@ -101,7 +115,10 @@ def render() -> None:
 
     # Search is the first tab, so it is the one open after sign-in.
     tab_labels = ["Search", "Upload", "Library"]
+    show_report = can_view_vin_report_tab(current_role())
     show_admin = can_view_vin_admin_tab(current_role())
+    if show_report:
+        tab_labels.append("Report")
     if show_admin:
         tab_labels.append("Admin")
     open_tab = st.session_state.pop("vin_docs_open_tab", None)
@@ -113,8 +130,13 @@ def render() -> None:
         _render_upload_panel(store)
     with tabs[2]:
         _render_library(store)
+    next_tab = 3
+    if show_report:
+        with tabs[next_tab]:
+            _render_report(store)
+        next_tab += 1
     if show_admin:
-        with tabs[3]:
+        with tabs[next_tab]:
             _render_admin(store)
 
 
@@ -768,6 +790,106 @@ def _render_upload(store: SupabaseVinDocumentStore) -> None:
             errors.append(f"{upload.name}: {_storage_message(exc)}")
     st.session_state["vin_upload_flash"] = {"saved": saved, "errors": errors, "vin": saved_vin}
     st.rerun()
+
+
+def _render_report(store: SupabaseVinDocumentStore) -> None:
+    """Technician upload counts. Main admin only."""
+    if not can_view_vin_report_tab(current_role()):
+        return
+    st.markdown(
+        section_title(
+            "Technician upload report",
+            "Each Diagnostic Pods technician and how many VIN Documents files they "
+            "uploaded in the selected dates. Dates use Eastern time.",
+        ),
+        unsafe_allow_html=True,
+    )
+    default_start, default_end = month_to_date_range()
+    start_col, end_col = st.columns(2)
+    with start_col:
+        start = st.date_input(
+            "Start date",
+            value=default_start,
+            format="MM/DD/YYYY",
+            key="vin_report_start",
+            help="Uploads on this Eastern calendar date are included.",
+        )
+    with end_col:
+        end = st.date_input(
+            "End date",
+            value=default_end,
+            format="MM/DD/YYYY",
+            key="vin_report_end",
+            help="Uploads on this Eastern calendar date are included. Use the same day as the start date for a one-day report.",
+        )
+    range_error = validate_report_date_range(start, end)
+    if range_error:
+        st.error(range_error)
+        return
+
+    if not store_records_technician_name(store):
+        st.warning(
+            "Technician names are not stored until supabase/vin_documents_technician_name.sql "
+            "is run in the Supabase SQL Editor. Uploads in this period are counted as Not recorded."
+        )
+
+    roster_names, roster_error = _report_roster_names()
+    if roster_error:
+        st.error(roster_error)
+        if _needs_pods_roster_setup(Exception(roster_error)):
+            _show_pods_roster_sql()
+
+    try:
+        documents = store.list_all()
+    except Exception as exc:
+        st.error(_storage_message(exc))
+        if _needs_setup(exc):
+            _show_sql()
+        return
+
+    report = build_technician_upload_report(documents, roster_names, start, end)
+    st.caption(
+        f"{format_report_range(report.start, report.end)} · "
+        f"{report.total} upload(s) in this period."
+    )
+    rows = report_table_rows(report)
+    if rows:
+        st.dataframe(rows, hide_index=True, width="stretch")
+    else:
+        st.info("No Diagnostic Pods technicians are on the roster yet.")
+    if report.has_unrecorded:
+        st.warning(
+            f"{NOT_RECORDED_LABEL}: {report.unrecorded} upload(s) in this period "
+            "have no recorded technician name."
+        )
+    st.caption(f"Total uploads: {report.total}")
+
+    generated_at = datetime.now(ZoneInfo("America/New_York"))
+    st.download_button(
+        "Export to PDF",
+        data=generate_vin_technician_upload_report_pdf(report, generated_at=generated_at),
+        file_name=vin_technician_upload_report_pdf_filename(report.start, report.end),
+        mime="application/pdf",
+        key="vin_report_export_pdf",
+        type="primary",
+        help="Technician names A to Z, upload counts, and the total for this date range.",
+    )
+
+
+def _report_roster_names() -> tuple[list[str], str | None]:
+    """Diagnostic Pods technicians for the report. A failed read still lets counts run."""
+    tech_store = get_vin_technician_store()
+    if tech_store is None:
+        return [], MISSING_PODS_MESSAGE
+    try:
+        loader = getattr(tech_store, "list_pod_technician_names", None)
+        if loader is None:
+            names = tech_store.list_names()
+        else:
+            names = loader()
+        return alphabetical_technician_names(names), None
+    except Exception as exc:
+        return [], pods_roster_error_message(exc)
 
 
 def _render_admin(store: SupabaseVinDocumentStore) -> None:

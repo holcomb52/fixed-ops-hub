@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from lib.admin_totp import generate_totp_secret
 from lib.app_auth import (
     PARTS_MANAGER_PAGES,
     ROLE_ADMIN,
@@ -15,6 +16,15 @@ from lib.app_auth import (
     ROLE_TECHNICIAN,
     ROLE_WARRANTY_ADMIN,
     TECHNICIAN_PAGES,
+    TOTP_STATUS_ABSENT,
+    TOTP_STATUS_INVALID,
+    TOTP_STATUS_READY,
+    TOTP_STATUS_UNREADABLE,
+    admin_login_requires_totp,
+    admin_totp_blocks_admin_login,
+    admin_totp_enabled,
+    admin_totp_secret_invalid,
+    admin_totp_status,
     allowed_pages,
     auth_enabled,
     clamp_nav_page,
@@ -24,6 +34,7 @@ from lib.app_auth import (
     needs_password_warning,
     resolve_login,
     session_may_proceed,
+    sign_out,
     _match_password,
     _secret,
 )
@@ -268,6 +279,88 @@ class AppAuthTests(unittest.TestCase):
         self.assertTrue(needs_password_warning(database_configured=True, auth_on=False))
         self.assertFalse(needs_password_warning(database_configured=True, auth_on=True))
         self.assertFalse(needs_password_warning(database_configured=False, auth_on=False))
+
+    def test_admin_totp_gates_only_the_main_admin_when_secret_is_set(self):
+        secret = generate_totp_secret()
+        self.assertTrue(admin_login_requires_totp(ROLE_ADMIN, totp_secret=secret))
+        self.assertFalse(admin_login_requires_totp(ROLE_ADMIN, totp_secret=""))
+        self.assertFalse(admin_login_requires_totp(ROLE_PARTS_MANAGER, totp_secret=secret))
+        self.assertFalse(admin_login_requires_totp(ROLE_TECHNICIAN, totp_secret=secret))
+        self.assertFalse(admin_login_requires_totp(ROLE_ADVISOR, totp_secret=secret))
+        self.assertFalse(admin_login_requires_totp(ROLE_WARRANTY_ADMIN, totp_secret=secret))
+
+    def test_missing_admin_totp_secret_does_not_enable_2fa(self):
+        class _Secrets(dict):
+            def get(self, key, default=""):
+                return dict.get(self, key, default)
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("lib.app_auth.st") as fake_st:
+                fake_st.secrets = _Secrets({"APP_PASSWORD": "boss"})
+                self.assertFalse(admin_totp_enabled())
+                self.assertFalse(admin_totp_secret_invalid())
+                fake_st.secrets = _Secrets(
+                    {"APP_PASSWORD": "boss", "ADMIN_TOTP_SECRET": generate_totp_secret()}
+                )
+                self.assertTrue(admin_totp_enabled())
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_READY)
+                fake_st.secrets = _Secrets(
+                    {"APP_PASSWORD": "boss", "ADMIN_TOTP_SECRET": "not-a-valid-key"}
+                )
+                self.assertFalse(admin_totp_enabled())
+                self.assertTrue(admin_totp_secret_invalid())
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_INVALID)
+                self.assertTrue(admin_totp_blocks_admin_login())
+
+                class _BrokenSecrets:
+                    def get(self, key, default=""):
+                        raise RuntimeError("secrets unavailable")
+
+                fake_st.secrets = _BrokenSecrets()
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_UNREADABLE)
+                self.assertTrue(admin_totp_blocks_admin_login())
+                self.assertFalse(admin_totp_enabled())
+
+                class _MissingSecrets:
+                    def get(self, key, default=""):
+                        raise type("StreamlitSecretNotFoundError", (Exception,), {})()
+
+                fake_st.secrets = _MissingSecrets()
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_ABSENT)
+                self.assertFalse(admin_totp_blocks_admin_login())
+
+    def test_sign_out_clears_admin_2fa_session_keys(self):
+        auth_src = (Path(__file__).resolve().parent.parent / "lib" / "app_auth.py").read_text()
+        app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        self.assertIn("fixed_ops_admin_2fa_pending", auth_src)
+        self.assertIn("Authenticator code", auth_src)
+        self.assertIn("admin_2fa_setup_needed()", app_src)
+        self.assertIn("render_admin_2fa_setup()", app_src)
+        self.assertIn("ADMIN_TOTP_SECRET", (Path(__file__).resolve().parent.parent / "lib" / "admin_totp.py").read_text())
+
+        class _State(dict):
+            def pop(self, key, default=None):
+                return dict.pop(self, key, default)
+
+        state = _State(
+            {
+                "fixed_ops_authenticated": True,
+                "fixed_ops_role": ROLE_ADMIN,
+                "fixed_ops_user_label": "Admin",
+                "fixed_ops_admin_2fa_pending": True,
+                "fixed_ops_admin_2fa_failures": 2,
+                "fixed_ops_admin_2fa_setup_secret": "ABC",
+                "nav_page": "Home",
+            }
+        )
+        with patch("lib.app_auth.st") as fake_st:
+            fake_st.session_state = state
+            sign_out()
+        self.assertNotIn("fixed_ops_authenticated", state)
+        self.assertNotIn("fixed_ops_admin_2fa_pending", state)
+        self.assertNotIn("fixed_ops_admin_2fa_failures", state)
+        self.assertNotIn("fixed_ops_admin_2fa_setup_secret", state)
+        self.assertNotIn("nav_page", state)
 
 
 if __name__ == "__main__":

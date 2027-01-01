@@ -23,6 +23,7 @@ class RepoIntegrityTests(unittest.TestCase):
         text = example.read_text()
         self.assertIn("SUPABASE_URL=", text)
         self.assertIn("SUPABASE_KEY=", text)
+        self.assertIn("ADMIN_TOTP_SECRET", text)
         self.assertNotIn("eyJ", text)
 
     def test_schema_includes_advisor_training_and_rls(self):

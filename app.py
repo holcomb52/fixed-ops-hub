@@ -39,6 +39,7 @@ if not cloud_python_supported(_PY):
 
 try:
     from lib.app_auth import (
+        admin_2fa_setup_needed,
         allowed_pages,
         auth_enabled,
         clamp_nav_page,
@@ -46,6 +47,8 @@ try:
         is_parts_manager,
         is_vin_only_role,
         needs_password_warning,
+        render_admin_2fa_setup,
+        render_admin_2fa_sidebar_notice,
         require_login,
         sign_out,
     )
@@ -90,6 +93,10 @@ st.set_page_config(
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 if not require_login():
+    st.stop()
+
+if admin_2fa_setup_needed():
+    render_admin_2fa_setup()
     st.stop()
 
 ALL_PAGES = {
@@ -155,6 +162,7 @@ with st.sidebar:
             "No APP_PASSWORD is set. Anyone with this URL can open payroll and reports. "
             "Add APP_PASSWORD in Streamlit secrets or .env."
         )
+    render_admin_2fa_sidebar_notice()
     if configured_key_role() == "anon":
         st.warning(
             "SUPABASE_KEY looks like the anon/publishable key. "

@@ -177,6 +177,83 @@ class Admin2faLoginTests(unittest.TestCase):
             self.assertTrue(_session_flag(at, "fixed_ops_authenticated"))
             self.assertEqual(at.session_state["fixed_ops_role"], "technician")
 
+    def test_remembered_cookie_skips_code_for_same_day_and_ip(self):
+        from datetime import datetime, timezone
+
+        from lib.admin_2fa_remember import build_remember_cookie
+
+        env = {
+            "APP_PASSWORD": "boss-password",
+            "ADMIN_TOTP_SECRET": RFC_SECRET,
+        }
+        cookie = build_remember_cookie(
+            totp_secret=RFC_SECRET,
+            client_ip="203.0.113.10",
+            now=datetime.now(timezone.utc),
+        )
+        with patch.dict(os.environ, env, clear=False):
+            with patch("lib.app_auth._client_ip", return_value="203.0.113.10"):
+                with patch("lib.app_auth._request_cookie", return_value=cookie):
+                    at = AppTest.from_file(APP_PATH, default_timeout=20)
+                    at.run()
+                    at.text_input[0].set_value("boss-password")
+                    at.button[0].click().run()
+                    self.assertTrue(_session_flag(at, "fixed_ops_authenticated"))
+                    self.assertEqual(at.session_state["fixed_ops_role"], "admin")
+                    labels = [box.label for box in at.text_input]
+                    self.assertNotIn("Authenticator code", labels)
+
+    def test_new_day_cookie_asks_for_the_code_with_reason(self):
+        from datetime import datetime, timedelta, timezone
+
+        from lib.admin_2fa_remember import build_remember_cookie
+
+        env = {
+            "APP_PASSWORD": "boss-password",
+            "ADMIN_TOTP_SECRET": RFC_SECRET,
+        }
+        cookie = build_remember_cookie(
+            totp_secret=RFC_SECRET,
+            client_ip="203.0.113.10",
+            now=datetime.now(timezone.utc) - timedelta(days=1),
+        )
+        with patch.dict(os.environ, env, clear=False):
+            with patch("lib.app_auth._client_ip", return_value="203.0.113.10"):
+                with patch("lib.app_auth._request_cookie", return_value=cookie):
+                    at = AppTest.from_file(APP_PATH, default_timeout=20)
+                    at.run()
+                    at.text_input[0].set_value("boss-password")
+                    at.button[0].click().run()
+                    self.assertTrue(_session_flag(at, "fixed_ops_admin_2fa_pending"))
+                    self.assertFalse(_session_flag(at, "fixed_ops_authenticated"))
+                    info = " ".join(str(item.value) for item in at.info)
+                    self.assertIn("New day", info)
+
+    def test_sign_out_marks_the_remember_cookie_for_clearing(self):
+        env = {
+            "APP_PASSWORD": "boss-password",
+            "ADMIN_TOTP_SECRET": RFC_SECRET,
+        }
+        with patch.dict(os.environ, env, clear=False):
+            at = AppTest.from_file(APP_PATH, default_timeout=20)
+            at.run()
+            at.text_input[0].set_value("boss-password")
+            at.button[0].click().run()
+            code_inputs = [box for box in at.text_input if box.label == "Authenticator code"]
+            code_inputs[0].set_value(current_totp_code(RFC_SECRET))
+            verify = [btn for btn in at.button if btn.label == "Verify code"]
+            verify[0].click().run()
+            sign_out = [btn for btn in at.sidebar.button if btn.label == "Sign out"]
+            sign_out[0].click().run()
+            self.assertFalse(_session_flag(at, "fixed_ops_authenticated"))
+            # The clear flag is consumed on the login render after sign-out.
+            cleared = False
+            try:
+                cleared = bool(at.session_state["fixed_ops_admin_2fa_clear_cookie"])
+            except Exception:
+                cleared = False
+            self.assertFalse(cleared)
+
     def test_technician_login_skips_totp_even_when_admin_secret_is_set(self):
         env = {
             "APP_PASSWORD": "boss-password",

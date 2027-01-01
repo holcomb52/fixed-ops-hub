@@ -95,6 +95,7 @@ The main admin login can ask for a 6-digit code from Google Authenticator or Mic
 3. On the setup screen, scan the QR code (or type the setup key) into the authenticator app.
 4. Paste the setup key into Streamlit secrets as `ADMIN_TOTP_SECRET = "..."`.
 5. Reboot the app. The next admin sign-in asks for the password, then the 6-digit code.
+6. After a successful code, the same browser can skip the code for the rest of that Eastern Time calendar day, as long as the network IP stays the same. A new day, a different IP, or Sign out asks for the code again. Switching a phone between Wi-Fi and cell data counts as a different IP.
 
 You can also generate a key without the setup screen:
 

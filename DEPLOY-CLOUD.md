@@ -72,6 +72,8 @@ If your GitHub username is different, replace `holcomb52` in the URL.
 SUPABASE_URL = "https://YOUR_PROJECT.supabase.co"
 SUPABASE_KEY = "your_service_role_key_here"
 APP_PASSWORD = "choose-a-strong-admin-password"
+# Optional. Leave this out until you finish the admin 2FA setup screen.
+# ADMIN_TOTP_SECRET = "paste-the-generated-setup-key-here"
 PARTS_MANAGER_PASSWORD = "choose-a-strong-parts-password"
 PARTS_MANAGER_LABEL = "Parts Manager"
 TECHNICIAN_PASSWORD = "choose-a-different-technician-password"
@@ -85,6 +87,7 @@ WARRANTY_ADMIN_LABEL = "Warranty Admin"
 Use the **service_role** key from Supabase (not the anon key). After RLS is enabled, the anon key cannot read or write payroll tables.
 
 - `APP_PASSWORD` — full Fixed Ops Hub access (you), including VIN Documents. **Required** whenever the app is on a public URL with Supabase connected.
+- `ADMIN_TOTP_SECRET` — optional. Turns on a 6-digit authenticator code after the admin password. Leave it out and admin login still works. If it is set but invalid, admin sign-in is blocked until you fix or remove it. After deploy, sign in as admin, scan the setup QR code, paste the key here, and reboot. Other roles do not use this secret.
 - `PARTS_MANAGER_PASSWORD` — Parts, Reports, and VIN Documents (Parts Manager)
 - `TECHNICIAN_PASSWORD` — VIN Documents only. Give this password to technicians.
 - `ADVISOR_PASSWORD` — VIN Documents only. Optional. Advisors land on Search, Upload, and Library.
@@ -106,6 +109,8 @@ In **Google Chrome** on Mac and Windows, bookmark your Streamlit URL.
 
 Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER_PASSWORD`, or give technicians, advisors, and the warranty admin their VIN Documents password. Those three land on VIN Documents.
 
+To turn on admin 2FA after the first sign-in, follow the setup screen, add `ADMIN_TOTP_SECRET` in Secrets, and reboot. Until that secret is set, the admin password alone still opens the app.
+
 ---
 
 ## Important notes
@@ -115,6 +120,7 @@ Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER
 | **No Windows install** | Cloud runs on Streamlit servers — your PC only needs Chrome |
 | **Saved reports** | Payroll and warranty saves go to Supabase when configured |
 | **Passwords** | `APP_PASSWORD` = full app; `PARTS_MANAGER_PASSWORD` = Parts, Reports, and VIN Documents; `TECHNICIAN_PASSWORD`, `ADVISOR_PASSWORD`, and `WARRANTY_ADMIN_PASSWORD` = VIN Documents only |
+| **Admin 2FA** | Optional `ADMIN_TOTP_SECRET`. After the admin password, a 6-digit authenticator code is required. A missing secret does not lock admin out. An invalid secret blocks admin sign-in until it is fixed or removed. Five wrong codes lock admin 2FA for 10 minutes. Other roles stay password-only. |
 | **Updates** | Push changes to GitHub → Streamlit redeploys automatically |
 | **AI** | This app does not use AI — it is spreadsheet math and reporting only |
 

@@ -88,7 +88,7 @@ The app stays locked until `APP_PASSWORD` is set. Sign in with that password. Wi
 
 ### Admin two-factor authentication (optional)
 
-The main admin login can ask for a 6-digit code from Google Authenticator or Microsoft Authenticator after `APP_PASSWORD`. Other roles are unchanged. If `ADMIN_TOTP_SECRET` is not set, admin login still works as today, and the admin sees a setup screen.
+The main admin login can ask for a 6-digit code from Google Authenticator or Microsoft Authenticator after `APP_PASSWORD`. Other roles are unchanged. If `ADMIN_TOTP_SECRET` is not set, admin login still works as today, and the admin sees a setup screen. If the secret is set but invalid, or secrets cannot be read, admin sign-in is blocked until the secret is fixed or removed.
 
 1. Deploy or reboot with the new code. Do **not** add `ADMIN_TOTP_SECRET` yet.
 2. Sign in with `APP_PASSWORD`.

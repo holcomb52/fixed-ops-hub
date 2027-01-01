@@ -20,6 +20,7 @@ TOTP_DIGITS = 6
 TOTP_INTERVAL_SECONDS = 30
 TOTP_VALID_WINDOW = 1  # accept the previous and next 30-second step
 ADMIN_TOTP_MAX_ATTEMPTS = 5
+ADMIN_TOTP_LOCKOUT_SECONDS = 10 * 60  # survives password retries and new sessions
 
 _BASE32_RE = re.compile(r"^[A-Z2-7]+=*$")
 _TimeLike = Union[int, float]
@@ -121,3 +122,76 @@ def totp_attempts_remaining(
 ) -> int:
     remaining = int(max_attempts) - int(failed_attempts)
     return remaining if remaining > 0 else 0
+
+
+class TotpAttemptGuard:
+    """Process-wide admin TOTP failure counter with a cooldown lockout."""
+
+    def __init__(
+        self,
+        *,
+        max_attempts: int = ADMIN_TOTP_MAX_ATTEMPTS,
+        lockout_seconds: int = ADMIN_TOTP_LOCKOUT_SECONDS,
+    ) -> None:
+        self.max_attempts = int(max_attempts)
+        self.lockout_seconds = int(lockout_seconds)
+        self.failures = 0
+        self.locked_until = 0.0
+
+    def _now(self, now: Optional[float] = None) -> float:
+        if now is None:
+            import time
+
+            return time.time()
+        return float(now)
+
+    def _refresh(self, now: Optional[float] = None) -> None:
+        current = self._now(now)
+        if self.locked_until and current >= self.locked_until:
+            self.failures = 0
+            self.locked_until = 0.0
+
+    def is_locked(self, now: Optional[float] = None) -> bool:
+        self._refresh(now)
+        return self.locked_until > self._now(now)
+
+    def lock_remaining_seconds(self, now: Optional[float] = None) -> int:
+        if not self.is_locked(now):
+            return 0
+        remaining = int(self.locked_until - self._now(now))
+        return remaining if remaining > 0 else 0
+
+    def attempts_remaining(self, now: Optional[float] = None) -> int:
+        self._refresh(now)
+        if self.is_locked(now):
+            return 0
+        return totp_attempts_remaining(self.failures, max_attempts=self.max_attempts)
+
+    def record_failure(self, now: Optional[float] = None) -> None:
+        current = self._now(now)
+        self._refresh(current)
+        if self.is_locked(current):
+            return
+        self.failures += 1
+        if self.failures >= self.max_attempts:
+            self.locked_until = current + self.lockout_seconds
+
+    def record_success(self) -> None:
+        self.failures = 0
+        self.locked_until = 0.0
+
+    def reset(self) -> None:
+        self.record_success()
+
+
+_PROCESS_GUARD = TotpAttemptGuard()
+
+
+def process_totp_guard() -> TotpAttemptGuard:
+    """Return the guard shared by every session in this app process."""
+    return _PROCESS_GUARD
+
+
+def reset_process_totp_guard() -> None:
+    """Clear the process lockout. Used by tests."""
+    _PROCESS_GUARD.reset()

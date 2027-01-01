@@ -16,9 +16,15 @@ from lib.app_auth import (
     ROLE_TECHNICIAN,
     ROLE_WARRANTY_ADMIN,
     TECHNICIAN_PAGES,
+    TOTP_STATUS_ABSENT,
+    TOTP_STATUS_INVALID,
+    TOTP_STATUS_READY,
+    TOTP_STATUS_UNREADABLE,
     admin_login_requires_totp,
+    admin_totp_blocks_admin_login,
     admin_totp_enabled,
     admin_totp_secret_invalid,
+    admin_totp_status,
     allowed_pages,
     auth_enabled,
     clamp_nav_page,
@@ -297,11 +303,31 @@ class AppAuthTests(unittest.TestCase):
                     {"APP_PASSWORD": "boss", "ADMIN_TOTP_SECRET": generate_totp_secret()}
                 )
                 self.assertTrue(admin_totp_enabled())
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_READY)
                 fake_st.secrets = _Secrets(
                     {"APP_PASSWORD": "boss", "ADMIN_TOTP_SECRET": "not-a-valid-key"}
                 )
                 self.assertFalse(admin_totp_enabled())
                 self.assertTrue(admin_totp_secret_invalid())
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_INVALID)
+                self.assertTrue(admin_totp_blocks_admin_login())
+
+                class _BrokenSecrets:
+                    def get(self, key, default=""):
+                        raise RuntimeError("secrets unavailable")
+
+                fake_st.secrets = _BrokenSecrets()
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_UNREADABLE)
+                self.assertTrue(admin_totp_blocks_admin_login())
+                self.assertFalse(admin_totp_enabled())
+
+                class _MissingSecrets:
+                    def get(self, key, default=""):
+                        raise type("StreamlitSecretNotFoundError", (Exception,), {})()
+
+                fake_st.secrets = _MissingSecrets()
+                self.assertEqual(admin_totp_status(), TOTP_STATUS_ABSENT)
+                self.assertFalse(admin_totp_blocks_admin_login())
 
     def test_sign_out_clears_admin_2fa_session_keys(self):
         auth_src = (Path(__file__).resolve().parent.parent / "lib" / "app_auth.py").read_text()

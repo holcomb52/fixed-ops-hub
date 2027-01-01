@@ -9,7 +9,13 @@ from unittest.mock import patch
 
 from streamlit.testing.v1 import AppTest
 
-from lib.admin_totp import ADMIN_TOTP_MAX_ATTEMPTS, current_totp_code, generate_totp_secret
+from lib.admin_totp import (
+    ADMIN_TOTP_MAX_ATTEMPTS,
+    current_totp_code,
+    generate_totp_secret,
+    process_totp_guard,
+    reset_process_totp_guard,
+)
 
 APP_PATH = os.path.join(os.path.dirname(__file__), "..", "app.py")
 RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -35,6 +41,10 @@ class Admin2faLoginTests(unittest.TestCase):
     def tearDownClass(cls):
         if os.path.exists(_SECRETS_BACKUP) and not os.path.exists(_SECRETS_PATH):
             os.replace(_SECRETS_BACKUP, _SECRETS_PATH)
+        reset_process_totp_guard()
+
+    def setUp(self):
+        reset_process_totp_guard()
 
     def test_admin_password_without_totp_secret_reaches_setup_then_app(self):
         env = {
@@ -117,11 +127,55 @@ class Admin2faLoginTests(unittest.TestCase):
                 verify[0].click().run()
             self.assertFalse(_session_flag(at, "fixed_ops_authenticated"))
             errors = " ".join(str(item.value) for item in at.error)
-            self.assertIn("Too many incorrect codes", errors)
-            self.assertIn("Too many attempts", errors)
+            self.assertIn("Too many incorrect authenticator codes", errors)
+            self.assertIn("locked", errors.lower())
             labels = [btn.label for btn in at.button]
             self.assertIn("Back to password", labels)
             self.assertNotIn("Verify code", labels)
+            self.assertTrue(process_totp_guard().is_locked())
+
+            back = [btn for btn in at.button if btn.label == "Back to password"]
+            back[0].click().run()
+            at.text_input[0].set_value("boss-password")
+            at.button[0].click().run()
+            self.assertFalse(_session_flag(at, "fixed_ops_authenticated"))
+            self.assertFalse(_session_flag(at, "fixed_ops_admin_2fa_pending"))
+            errors = " ".join(str(item.value) for item in at.error)
+            self.assertIn("locked", errors.lower())
+
+            fresh = AppTest.from_file(APP_PATH, default_timeout=20)
+            fresh.run()
+            fresh.text_input[0].set_value("boss-password")
+            fresh.button[0].click().run()
+            self.assertFalse(_session_flag(fresh, "fixed_ops_authenticated"))
+            errors = " ".join(str(item.value) for item in fresh.error)
+            self.assertIn("locked", errors.lower())
+
+    def test_invalid_totp_secret_blocks_admin_before_password_is_accepted(self):
+        env = {
+            "APP_PASSWORD": "boss-password",
+            "TECHNICIAN_PASSWORD": "tech-password",
+            "ADMIN_TOTP_SECRET": "not-a-valid-key",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            at = AppTest.from_file(APP_PATH, default_timeout=20)
+            at.run()
+            errors = " ".join(str(item.value) for item in at.error)
+            self.assertIn("Admin sign-in is blocked", errors)
+            self.assertIn("not a valid authenticator key", errors)
+            at.text_input[0].set_value("boss-password")
+            at.button[0].click().run()
+            self.assertFalse(_session_flag(at, "fixed_ops_authenticated"))
+            self.assertFalse(_session_flag(at, "fixed_ops_admin_2fa_pending"))
+            errors = " ".join(str(item.value) for item in at.error)
+            self.assertIn("Admin sign-in is blocked", errors)
+            markdown = " ".join(str(item.value) for item in at.markdown)
+            self.assertNotIn("Set up admin two-factor authentication", markdown)
+
+            at.text_input[0].set_value("tech-password")
+            at.button[0].click().run()
+            self.assertTrue(_session_flag(at, "fixed_ops_authenticated"))
+            self.assertEqual(at.session_state["fixed_ops_role"], "technician")
 
     def test_technician_login_skips_totp_even_when_admin_secret_is_set(self):
         env = {

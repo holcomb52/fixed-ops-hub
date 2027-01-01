@@ -5,11 +5,15 @@ from __future__ import annotations
 import unittest
 
 from lib.admin_totp import (
+    ADMIN_TOTP_LOCKOUT_SECONDS,
     ADMIN_TOTP_MAX_ATTEMPTS,
+    TotpAttemptGuard,
     current_totp_code,
     generate_totp_secret,
     normalize_totp_code,
     normalize_totp_secret,
+    process_totp_guard,
+    reset_process_totp_guard,
     totp_attempts_exhausted,
     totp_attempts_remaining,
     totp_provisioning_uri,
@@ -72,6 +76,33 @@ class AdminTotpTests(unittest.TestCase):
         self.assertEqual(totp_attempts_remaining(5), 0)
         self.assertFalse(totp_attempts_exhausted(4))
         self.assertTrue(totp_attempts_exhausted(5))
+
+    def test_process_lockout_survives_until_cooldown(self):
+        guard = TotpAttemptGuard(max_attempts=5, lockout_seconds=ADMIN_TOTP_LOCKOUT_SECONDS)
+        now = 1_700_000_000.0
+        for _ in range(4):
+            guard.record_failure(now=now)
+            self.assertFalse(guard.is_locked(now=now))
+        guard.record_failure(now=now)
+        self.assertTrue(guard.is_locked(now=now))
+        self.assertEqual(guard.attempts_remaining(now=now), 0)
+        self.assertGreater(guard.lock_remaining_seconds(now=now), 0)
+        later = now + ADMIN_TOTP_LOCKOUT_SECONDS - 1
+        self.assertTrue(guard.is_locked(now=later))
+        unlocked = now + ADMIN_TOTP_LOCKOUT_SECONDS
+        self.assertFalse(guard.is_locked(now=unlocked))
+        self.assertEqual(guard.attempts_remaining(now=unlocked), ADMIN_TOTP_MAX_ATTEMPTS)
+        guard.record_failure(now=unlocked)
+        guard.record_success()
+        self.assertFalse(guard.is_locked(now=unlocked))
+        self.assertEqual(guard.attempts_remaining(now=unlocked), ADMIN_TOTP_MAX_ATTEMPTS)
+
+    def test_process_guard_is_shared(self):
+        reset_process_totp_guard()
+        process_totp_guard().record_failure(now=1_700_000_000.0)
+        self.assertEqual(process_totp_guard().failures, 1)
+        reset_process_totp_guard()
+        self.assertEqual(process_totp_guard().failures, 0)
 
 
 if __name__ == "__main__":

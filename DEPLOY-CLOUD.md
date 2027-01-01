@@ -109,7 +109,7 @@ In **Google Chrome** on Mac and Windows, bookmark your Streamlit URL.
 
 Sign in with `APP_PASSWORD` (full access), give the Parts Manager `PARTS_MANAGER_PASSWORD`, or give technicians, advisors, and the warranty admin their VIN Documents password. Those three land on VIN Documents.
 
-To turn on admin 2FA after the first sign-in, follow the setup screen, add `ADMIN_TOTP_SECRET` in Secrets, and reboot. Until that secret is set, the admin password alone still opens the app.
+To turn on admin 2FA after the first sign-in, follow the setup screen, add `ADMIN_TOTP_SECRET` in Secrets, and reboot. Until that secret is set, the admin password alone still opens the app. After a successful code, the admin is asked again at the first sign-in of a new Eastern Time day, or whenever the IP address changes. Switching a phone between Wi-Fi and cell data will ask again.
 
 ---
 

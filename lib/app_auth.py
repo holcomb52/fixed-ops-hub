@@ -7,6 +7,14 @@ from typing import List, Optional, Tuple
 
 import streamlit as st
 
+from lib.admin_2fa_remember import (
+    ADMIN_2FA_COOKIE,
+    build_remember_cookie,
+    clear_cookie_javascript,
+    client_ip_from_headers,
+    cookie_javascript,
+    remember_decision,
+)
 from lib.admin_totp import (
     ADMIN_TOTP_SECRET_KEY,
     generate_totp_secret,
@@ -66,6 +74,9 @@ _ADMIN_2FA_SESSION_KEYS = (
     "fixed_ops_admin_2fa_setup_dismissed",
     "fixed_ops_admin_2fa_setup_confirmed",
     "fixed_ops_admin_2fa_error",
+    "fixed_ops_admin_2fa_reason",
+    "fixed_ops_admin_2fa_write_cookie",
+    "fixed_ops_admin_2fa_clear_cookie",
 )
 
 
@@ -332,6 +343,52 @@ def _grant_session(role: str, label: str) -> None:
     st.session_state.pop("fixed_ops_admin_2fa_failures", None)
 
 
+def _request_headers():
+    try:
+        return st.context.headers
+    except Exception:
+        return {}
+
+
+def _request_cookie() -> str:
+    try:
+        cookies = st.context.cookies
+        return str(cookies.get(ADMIN_2FA_COOKIE, "") or "")
+    except Exception:
+        return ""
+
+
+def _client_ip() -> str:
+    return client_ip_from_headers(_request_headers())
+
+
+def _emit_cookie_script(script: str) -> None:
+    try:
+        st.html(script, unsafe_allow_javascript=True)
+    except Exception:
+        pass
+
+
+def _queue_remember_cookie() -> None:
+    ip = _client_ip()
+    secret = _admin_totp_secret()
+    if not ip or not secret:
+        return
+    st.session_state.fixed_ops_admin_2fa_write_cookie = build_remember_cookie(
+        totp_secret=secret,
+        client_ip=ip,
+    )
+
+
+def render_admin_2fa_cookie_updates() -> None:
+    """Write or clear the remember-cookie after login, skip, or sign-out."""
+    pending_write = st.session_state.pop("fixed_ops_admin_2fa_write_cookie", None)
+    if pending_write:
+        _emit_cookie_script(cookie_javascript(str(pending_write)))
+    if st.session_state.pop("fixed_ops_admin_2fa_clear_cookie", None):
+        _emit_cookie_script(clear_cookie_javascript())
+
+
 def sign_out() -> None:
     for key in (
         "fixed_ops_authenticated",
@@ -344,6 +401,7 @@ def sign_out() -> None:
         *_ADMIN_2FA_SESSION_KEYS,
     ):
         st.session_state.pop(key, None)
+    st.session_state.fixed_ops_admin_2fa_clear_cookie = True
 
 
 def session_may_proceed(*, password_configured: bool, authenticated: bool) -> bool:
@@ -372,6 +430,9 @@ def _render_admin_totp_step() -> bool:
     guard = process_totp_guard()
     st.markdown("## Fixed Ops Hub")
     st.caption("Admin password accepted. Enter the 6-digit code from your authenticator app.")
+    reason = str(st.session_state.get("fixed_ops_admin_2fa_reason") or "")
+    if reason:
+        st.info(reason)
 
     last_error = st.session_state.pop("fixed_ops_admin_2fa_error", None)
     if last_error:
@@ -407,6 +468,7 @@ def _render_admin_totp_step() -> bool:
     if verify_clicked:
         if verify_totp_code(secret, entered):
             guard.record_success()
+            _queue_remember_cookie()
             _grant_session(ROLE_ADMIN, "Admin")
             st.rerun()
             return False
@@ -440,11 +502,13 @@ def require_login() -> bool:
         password_configured=True,
         authenticated=bool(st.session_state.get("fixed_ops_authenticated")),
     ):
+        render_admin_2fa_cookie_updates()
         return True
 
     if st.session_state.get("fixed_ops_admin_2fa_pending"):
         return _render_admin_totp_step()
 
+    render_admin_2fa_cookie_updates()
     st.markdown("## Fixed Ops Hub")
     st.caption("Sign in with your assigned password.")
     totp_status = admin_totp_status()
@@ -462,7 +526,16 @@ def require_login() -> bool:
                 if guard.is_locked():
                     st.error(_lockout_message(guard.lock_remaining_seconds()))
                     return False
+                skip_code, reason = remember_decision(
+                    cookie_value=_request_cookie(),
+                    totp_secret=_admin_totp_secret(),
+                    client_ip=_client_ip(),
+                )
+                if skip_code:
+                    _grant_session(role, label)
+                    st.rerun()
                 st.session_state.fixed_ops_admin_2fa_pending = True
+                st.session_state.fixed_ops_admin_2fa_reason = reason
                 st.session_state.pop("fixed_ops_authenticated", None)
                 st.rerun()
             _grant_session(role, label)

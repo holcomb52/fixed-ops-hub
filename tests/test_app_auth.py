@@ -334,6 +334,8 @@ class AppAuthTests(unittest.TestCase):
         app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text()
         self.assertIn("fixed_ops_admin_2fa_pending", auth_src)
         self.assertIn("Authenticator code", auth_src)
+        self.assertIn("fixed_ops_admin_2fa_clear_cookie", auth_src)
+        self.assertIn("remember_decision", auth_src)
         self.assertIn("admin_2fa_setup_needed()", app_src)
         self.assertIn("render_admin_2fa_setup()", app_src)
         self.assertIn("ADMIN_TOTP_SECRET", (Path(__file__).resolve().parent.parent / "lib" / "admin_totp.py").read_text())

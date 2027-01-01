@@ -7,6 +7,19 @@ from typing import List, Optional, Tuple
 
 import streamlit as st
 
+from lib.admin_totp import (
+    ADMIN_TOTP_MAX_ATTEMPTS,
+    ADMIN_TOTP_SECRET_KEY,
+    generate_totp_secret,
+    normalize_totp_secret,
+    totp_attempts_exhausted,
+    totp_attempts_remaining,
+    totp_provisioning_uri,
+    totp_qr_png_bytes,
+    totp_secret_is_usable,
+    verify_totp_code,
+)
+
 ROLE_ADMIN = "admin"
 ROLE_PARTS_MANAGER = "parts_manager"
 ROLE_TECHNICIAN = "technician"
@@ -42,6 +55,15 @@ TECHNICIAN_PAGES = VIN_ONLY_PAGES
 ADVISOR_PAGES = VIN_ONLY_PAGES
 WARRANTY_ADMIN_PAGES = VIN_ONLY_PAGES
 _VIN_ONLY_ROLES = {ROLE_TECHNICIAN, ROLE_ADVISOR, ROLE_WARRANTY_ADMIN}
+
+_ADMIN_2FA_SESSION_KEYS = (
+    "fixed_ops_admin_2fa_pending",
+    "fixed_ops_admin_2fa_failures",
+    "fixed_ops_admin_2fa_setup_secret",
+    "fixed_ops_admin_2fa_setup_dismissed",
+    "fixed_ops_admin_2fa_setup_confirmed",
+    "fixed_ops_admin_2fa_error",
+)
 
 
 def _secret(key: str, default: str = "") -> str:
@@ -88,6 +110,26 @@ def _warranty_admin_password() -> str:
 
 def _warranty_admin_label() -> str:
     return _secret("WARRANTY_ADMIN_LABEL", "Warranty Admin") or "Warranty Admin"
+
+
+def _admin_totp_secret() -> str:
+    return normalize_totp_secret(_secret(ADMIN_TOTP_SECRET_KEY))
+
+
+def admin_totp_enabled() -> bool:
+    """True when a usable ADMIN_TOTP_SECRET is configured."""
+    return totp_secret_is_usable(_admin_totp_secret())
+
+
+def admin_totp_secret_invalid() -> bool:
+    """True when the secret is present but cannot be used by an authenticator."""
+    raw = _secret(ADMIN_TOTP_SECRET_KEY)
+    return bool(raw) and not totp_secret_is_usable(raw)
+
+
+def admin_login_requires_totp(role: str, *, totp_secret: str = "") -> bool:
+    """Only the main admin password is gated by TOTP, and only when a secret is set."""
+    return role == ROLE_ADMIN and totp_secret_is_usable(totp_secret)
 
 
 def auth_enabled() -> bool:
@@ -208,6 +250,20 @@ def _match_password(entered: str) -> Optional[Tuple[str, str]]:
     )
 
 
+def _clear_admin_2fa_state() -> None:
+    for key in _ADMIN_2FA_SESSION_KEYS:
+        st.session_state.pop(key, None)
+
+
+def _grant_session(role: str, label: str) -> None:
+    st.session_state.fixed_ops_authenticated = True
+    st.session_state.fixed_ops_role = role
+    st.session_state.fixed_ops_user_label = label
+    st.session_state.nav_page = default_page_for_role(role)
+    st.session_state.pop("fixed_ops_admin_2fa_pending", None)
+    st.session_state.pop("fixed_ops_admin_2fa_failures", None)
+
+
 def sign_out() -> None:
     for key in (
         "fixed_ops_authenticated",
@@ -215,6 +271,9 @@ def sign_out() -> None:
         "fixed_ops_user_label",
         "nav_page",
         "pending_nav",
+        "fixed_ops_login_password",
+        "fixed_ops_admin_totp_code",
+        *_ADMIN_2FA_SESSION_KEYS,
     ):
         st.session_state.pop(key, None)
 
@@ -222,6 +281,75 @@ def sign_out() -> None:
 def session_may_proceed(*, password_configured: bool, authenticated: bool) -> bool:
     """The app does not open when no password is configured, or before sign-in."""
     return bool(password_configured and authenticated)
+
+
+def _render_admin_totp_step() -> bool:
+    """Second step after the admin password. Returns True only after a valid code."""
+    secret = _admin_totp_secret()
+    if not totp_secret_is_usable(secret):
+        # Secret was removed or became unusable mid-login. Do not lock the admin out.
+        _grant_session(ROLE_ADMIN, "Admin")
+        st.rerun()
+        return False
+
+    failures = int(st.session_state.get("fixed_ops_admin_2fa_failures") or 0)
+    st.markdown("## Fixed Ops Hub")
+    st.caption("Admin password accepted. Enter the 6-digit code from your authenticator app.")
+
+    last_error = st.session_state.pop("fixed_ops_admin_2fa_error", None)
+    if last_error:
+        st.error(str(last_error))
+
+    if totp_attempts_exhausted(failures):
+        st.error(
+            "Too many incorrect codes. Sign in with the admin password again, "
+            "then enter a new authenticator code."
+        )
+        if st.button("Back to password", use_container_width=True):
+            sign_out()
+            st.rerun()
+        return False
+
+    entered = st.text_input(
+        "Authenticator code",
+        max_chars=8,
+        key="fixed_ops_admin_totp_code",
+        help="Google Authenticator, Microsoft Authenticator, or any TOTP app.",
+    )
+    remaining = totp_attempts_remaining(failures)
+    st.caption(f"{remaining} attempt{'s' if remaining != 1 else ''} left in this sign-in.")
+
+    col_verify, col_back = st.columns(2)
+    with col_verify:
+        verify_clicked = st.button("Verify code", type="primary", use_container_width=True)
+    with col_back:
+        back_clicked = st.button("Back to password", use_container_width=True)
+
+    if back_clicked:
+        sign_out()
+        st.rerun()
+        return False
+
+    if verify_clicked:
+        if verify_totp_code(secret, entered):
+            _grant_session(ROLE_ADMIN, "Admin")
+            st.rerun()
+            return False
+        failures += 1
+        st.session_state.fixed_ops_admin_2fa_failures = failures
+        if totp_attempts_exhausted(failures):
+            st.session_state.fixed_ops_admin_2fa_error = (
+                "Incorrect authenticator code. Too many attempts — "
+                "sign in with the admin password again."
+            )
+        else:
+            left = totp_attempts_remaining(failures)
+            st.session_state.fixed_ops_admin_2fa_error = (
+                "Incorrect authenticator code. Check the 6-digit number in your app "
+                f"and try again. {left} attempt{'s' if left != 1 else ''} left."
+            )
+        st.rerun()
+    return False
 
 
 def require_login() -> bool:
@@ -245,6 +373,9 @@ def require_login() -> bool:
     ):
         return True
 
+    if st.session_state.get("fixed_ops_admin_2fa_pending"):
+        return _render_admin_totp_step()
+
     st.markdown("## Fixed Ops Hub")
     st.caption("Sign in with your assigned password.")
     entered = st.text_input("Password", type="password", key="fixed_ops_login_password")
@@ -252,13 +383,122 @@ def require_login() -> bool:
         matched = _match_password(entered)
         if matched:
             role, label = matched
-            st.session_state.fixed_ops_authenticated = True
-            st.session_state.fixed_ops_role = role
-            st.session_state.fixed_ops_user_label = label
-            st.session_state.nav_page = default_page_for_role(role)
+            if admin_login_requires_totp(role, totp_secret=_admin_totp_secret()):
+                st.session_state.fixed_ops_admin_2fa_pending = True
+                st.session_state.fixed_ops_admin_2fa_failures = 0
+                st.session_state.pop("fixed_ops_authenticated", None)
+                st.rerun()
+            _grant_session(role, label)
             st.rerun()
         st.error("Incorrect password.")
     return False
+
+
+def admin_2fa_setup_needed() -> bool:
+    """Show the one-time setup screen after the admin password, while 2FA is off."""
+    if not st.session_state.get("fixed_ops_authenticated"):
+        return False
+    if current_role() != ROLE_ADMIN:
+        return False
+    if admin_totp_enabled():
+        return False
+    return not bool(st.session_state.get("fixed_ops_admin_2fa_setup_dismissed"))
+
+
+def admin_2fa_notice_needed() -> bool:
+    """Admin-only reminder after the setup screen is dismissed, while 2FA is still off."""
+    if not st.session_state.get("fixed_ops_authenticated"):
+        return False
+    if current_role() != ROLE_ADMIN:
+        return False
+    return not admin_totp_enabled()
+
+
+def _setup_secret_for_session() -> str:
+    existing = normalize_totp_secret(st.session_state.get("fixed_ops_admin_2fa_setup_secret"))
+    if totp_secret_is_usable(existing):
+        return existing
+    secret = generate_totp_secret()
+    st.session_state.fixed_ops_admin_2fa_setup_secret = secret
+    return secret
+
+
+def render_admin_2fa_setup() -> None:
+    """QR / setup key for Bruce. Shown only after the admin password, and only while 2FA is off."""
+    secret = _setup_secret_for_session()
+    uri = totp_provisioning_uri(secret)
+
+    st.markdown("## Set up admin two-factor authentication")
+    if admin_totp_secret_invalid():
+        st.error(
+            "ADMIN_TOTP_SECRET is set, but it is not a valid authenticator key, "
+            "so admin 2FA is still off. Generate a new key below and replace the secret."
+        )
+    else:
+        st.warning(
+            "Admin two-factor authentication is not turned on yet. "
+            "The admin password still works. Other roles are unchanged."
+        )
+    st.markdown(
+        "This screen is only for the main admin login. Scan the QR code with "
+        "**Google Authenticator** or **Microsoft Authenticator**, then paste the "
+        "setup key into Streamlit secrets. The app does not save this key for you. "
+        "Copy the key from this screen before you continue — a new key is generated "
+        "each time setup opens."
+    )
+
+    try:
+        st.image(totp_qr_png_bytes(uri), caption="Scan this QR code with your authenticator app")
+    except Exception:
+        st.info("QR code could not be drawn. Enter the setup key by hand instead.")
+
+    st.markdown("**Setup key**")
+    st.code(secret, language="text")
+    st.markdown("**Add this line to Streamlit secrets** (Manage app → Settings → Secrets), then reboot:")
+    st.code(f'{ADMIN_TOTP_SECRET_KEY} = "{secret}"', language="toml")
+    st.caption(
+        "You can also run `python3 scripts/generate_admin_totp.py` on a computer "
+        "that has this project, if you would rather not use this screen."
+    )
+
+    confirm = st.text_input(
+        "Optional: enter the current 6-digit code to confirm the app is set up",
+        max_chars=8,
+        key="fixed_ops_admin_2fa_setup_confirm_code",
+    )
+    if st.button("Check this code", use_container_width=True):
+        if verify_totp_code(secret, confirm):
+            st.session_state.fixed_ops_admin_2fa_setup_confirmed = True
+            st.success(
+                "That code matches. Paste the setup key into Streamlit secrets and reboot. "
+                "The next admin sign-in will ask for a code."
+            )
+        else:
+            st.session_state.fixed_ops_admin_2fa_setup_confirmed = False
+            st.error("That code does not match this setup key. Wait for a new code and try again.")
+    elif st.session_state.get("fixed_ops_admin_2fa_setup_confirmed"):
+        st.success(
+            "Authenticator confirmed. Paste the setup key into Streamlit secrets and reboot."
+        )
+
+    if st.button("Continue to the app", type="primary", use_container_width=True):
+        st.session_state.fixed_ops_admin_2fa_setup_dismissed = True
+        st.rerun()
+
+
+def render_admin_2fa_sidebar_notice() -> None:
+    """Visible admin-only reminder that 2FA is not on yet."""
+    if not admin_2fa_notice_needed():
+        return
+    if admin_totp_secret_invalid():
+        st.warning(
+            "Admin 2FA is off because ADMIN_TOTP_SECRET is not a valid authenticator key."
+        )
+    else:
+        st.warning("Admin 2FA is not turned on yet.")
+    if st.button("Set up admin 2FA", use_container_width=True, key="fixed_ops_admin_2fa_setup_reopen"):
+        st.session_state.fixed_ops_admin_2fa_setup_dismissed = False
+        st.rerun()
 
 
 def clamp_nav_page(page: str, role: Optional[str] = None) -> str:

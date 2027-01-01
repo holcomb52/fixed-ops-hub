@@ -86,6 +86,24 @@ APP_PASSWORD = "choose-a-strong-password"
 
 The app stays locked until `APP_PASSWORD` is set. Sign in with that password. Without it, payroll and the other pages do not open.
 
+### Admin two-factor authentication (optional)
+
+The main admin login can ask for a 6-digit code from Google Authenticator or Microsoft Authenticator after `APP_PASSWORD`. Other roles are unchanged. If `ADMIN_TOTP_SECRET` is not set, admin login still works as today, and the admin sees a setup screen.
+
+1. Deploy or reboot with the new code. Do **not** add `ADMIN_TOTP_SECRET` yet.
+2. Sign in with `APP_PASSWORD`.
+3. On the setup screen, scan the QR code (or type the setup key) into the authenticator app.
+4. Paste the setup key into Streamlit secrets as `ADMIN_TOTP_SECRET = "..."`.
+5. Reboot the app. The next admin sign-in asks for the password, then the 6-digit code.
+
+You can also generate a key without the setup screen:
+
+```bash
+python3 scripts/generate_admin_totp.py
+```
+
+Never commit a real `ADMIN_TOTP_SECRET`.
+
 4. Bookmark your `https://something.streamlit.app` URL in Chrome
 
 Payroll, ELR, and parts math do not call an AI service. **Warranty Audit** does: it reads a repair-order photo with a vision model and compares it to the warranty manual you stored. Add this secret only if you use that page:
